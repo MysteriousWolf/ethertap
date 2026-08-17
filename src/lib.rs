@@ -37,6 +37,7 @@ pub mod network;
 pub mod osc;
 mod params;
 pub mod reconnect;
+pub use midi_watcher::MidiTargetDescriptor;
 pub use params::EtherTapParams;
 
 use network::{NetworkCommand, NetworkStatus, NetworkWorker, now_ms};
@@ -68,8 +69,11 @@ pub struct EtherTap {
     status_rx: crossbeam_channel::Receiver<NetworkStatus>,
     /// Sends clock tokens to the MIDI clock worker (Tick or BpmChanged).
     midi_clock_tx: crossbeam_channel::Sender<midi_clock::ClockMsg>,
-    /// Sends `Option<String>` to the MIDI worker when the output device changes.
-    device_change_tx: crossbeam_channel::Sender<Option<String>>,
+    /// Sends the full ordered target list to the MIDI worker when it changes
+    /// (device picker selection today; a mid-session state restore in
+    /// `adopt_restored_state()` — see its doc for why a full-list replace is
+    /// required rather than a single-device compat shape).
+    device_change_tx: crossbeam_channel::Sender<Vec<midi_watcher::MidiTargetDescriptor>>,
 
     /// GUI-visible device selection — write-through target the MIDI clock
     /// worker's auto-connect pick writes into (mirrors `last_device`'s
@@ -282,7 +286,8 @@ impl Default for EtherTap {
         let (status_tx, status_rx) = crossbeam_channel::bounded::<NetworkStatus>(64);
         let (midi_clock_tx, midi_clock_rx) =
             crossbeam_channel::bounded::<midi_clock::ClockMsg>(256);
-        let (device_change_tx, device_change_rx) = crossbeam_channel::bounded::<Option<String>>(16);
+        let (device_change_tx, device_change_rx) =
+            crossbeam_channel::bounded::<Vec<midi_watcher::MidiTargetDescriptor>>(16);
         let midi_bridge_connected = Arc::new(AtomicBool::new(false));
         let midi_bridge_connecting = Arc::new(AtomicBool::new(false));
         let midi_clock_stats = Arc::new(midi_clock::AtomicClockStats::default());
@@ -321,15 +326,12 @@ impl Default for EtherTap {
             .spawn(move || worker.run())
             .expect("failed to spawn network worker thread");
 
-        // Seed the worker's single-device constructor from the new
-        // multi-target persisted field's first entry — Checkpoint 2 only
-        // persists the ordered target list; wiring the worker to actually
-        // fan out to every entry (and retiring this single-`Option<String>`
-        // constructor shape) is Checkpoint 3's job. Malformed/corrupted JSON
-        // falls back to an empty target list (fail open, not panic) per the
+        // Seed the worker's full ordered target list from the persisted
+        // field — the worker (Checkpoint 3) fans `ClockMsg::Tick` out to
+        // every entry, not just the first. Malformed/corrupted JSON falls
+        // back to an empty target list (fail open, not panic) per the
         // spec's Risk mitigation.
         let initial_targets = parse_midi_out_targets(&params.midi_out_targets.lock());
-        let initial_device = initial_targets.first().map(|t| t.name.clone());
         let initial_ppq = params
             .midi_clock_ppq_atom
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -349,7 +351,7 @@ impl Default for EtherTap {
             midi_clock_rx,
             device_change_rx,
             midi_watch.worker_rx,
-            initial_device,
+            initial_targets,
             midi_bridge_connected.clone(),
             midi_bridge_connecting.clone(),
             midi_clock_stats.clone(),
@@ -1297,16 +1299,18 @@ impl EtherTap {
         self.occupied_slots.store(occupied, Ordering::Release);
         self.last_compatible_slot_count = compatible.count_ones() as u8;
 
-        // Re-derive the MIDI clock worker's target from the just-restored
-        // `midi_out_targets` field and push it through the same channel the
-        // editor's device picker uses. Without this, the worker's
-        // `initial_device` (seeded once in `Default::default()`, before the
-        // host restores any persisted state) is the only write site — a real
-        // session reload would silently lose the MIDI output selection: the
-        // worker never learns the restored device and never reconnects.
+        // Re-derive the MIDI clock worker's FULL target list from the
+        // just-restored `midi_out_targets` field and push it through the
+        // same channel the editor's device picker uses. Without this, the
+        // worker's `initial_targets` (seeded once at construction, before
+        // the host restores any persisted state) is the only write site — a
+        // real session reload (undo, preset reload, DAW project reopen with
+        // instance reuse — not a fresh construction) would silently lose the
+        // MIDI output selection: the worker never learns the restored
+        // targets and never reconnects. Must send every entry, not just the
+        // first — this is a full-list replace, not a single-device pick.
         let restored_targets = parse_midi_out_targets(&self.params.midi_out_targets.lock());
-        let restored_device = restored_targets.first().map(|t| t.name.clone());
-        let _ = self.device_change_tx.try_send(restored_device);
+        let _ = self.device_change_tx.try_send(restored_targets);
     }
 
     /// Dispatch a sync command.  `hard_reset = true` → `HardReset`, else `SyncNow`.
@@ -1407,9 +1411,9 @@ pub struct TestHandles {
     pub connected_device: Arc<Mutex<(String, String)>>,
     pub midi_clock_stats: Arc<midi_clock::AtomicClockStats>,
     pub midi_clock_drop_count: Arc<AtomicU32>,
-    /// Notifies the MIDI clock worker of an output-device change (same channel
-    /// the editor's device picker uses).
-    pub device_change_tx: crossbeam_channel::Sender<Option<String>>,
+    /// Notifies the MIDI clock worker of a full target-list replace (same
+    /// channel the editor's device picker uses).
+    pub device_change_tx: crossbeam_channel::Sender<Vec<midi_watcher::MidiTargetDescriptor>>,
     /// True while the worker holds an open connection to the selected output.
     pub midi_bridge_connected: Arc<AtomicBool>,
 }
@@ -1967,10 +1971,14 @@ mod tests {
 
         plugin.adopt_restored_state();
 
-        let received: Vec<Option<String>> = test_dc_rx.try_iter().collect();
+        let received: Vec<Vec<midi_watcher::MidiTargetDescriptor>> =
+            test_dc_rx.try_iter().collect();
         assert_eq!(
             received,
-            vec![Some("IAC Driver Bus 1".to_owned())],
+            vec![vec![midi_watcher::MidiTargetDescriptor {
+                name: "IAC Driver Bus 1".to_owned(),
+                stable_id: None,
+            }]],
             "adopt_restored_state must push the restored target through \
              device_change_tx so the worker reconnects after a session reload"
         );
@@ -1991,8 +1999,48 @@ mod tests {
 
         plugin.adopt_restored_state();
 
-        let received: Vec<Option<String>> = test_dc_rx.try_iter().collect();
-        assert_eq!(received, vec![None]);
+        let received: Vec<Vec<midi_watcher::MidiTargetDescriptor>> =
+            test_dc_rx.try_iter().collect();
+        assert_eq!(received, vec![Vec::new()]);
+    }
+
+    /// Finding 1 regression (Checkpoint 3, iteration 2 review): a 2+-entry
+    /// persisted target list must survive `adopt_restored_state()` in full —
+    /// the mid-session restore path (undo, preset reload, DAW project reopen
+    /// with instance reuse) must not truncate the list to just the first
+    /// entry the way the single-device-shaped compat channel used to.
+    #[test]
+    fn adopt_restored_state_pushes_every_entry_of_a_multi_target_list() {
+        let mut plugin = EtherTap::default();
+        let (test_dc_tx, test_dc_rx) = crossbeam_channel::bounded(8);
+        plugin.device_change_tx = test_dc_tx;
+
+        let targets = vec![
+            midi_watcher::MidiTargetDescriptor {
+                name: "IAC Driver Bus 1".to_owned(),
+                stable_id: None,
+            },
+            midi_watcher::MidiTargetDescriptor {
+                name: "IAC Driver Bus 2".to_owned(),
+                stable_id: Some(42),
+            },
+            midi_watcher::MidiTargetDescriptor {
+                name: "EtherTap Loopback".to_owned(),
+                stable_id: None,
+            },
+        ];
+        *plugin.params.midi_out_targets.lock() = serde_json::to_string(&targets).unwrap();
+
+        plugin.adopt_restored_state();
+
+        let received: Vec<Vec<midi_watcher::MidiTargetDescriptor>> =
+            test_dc_rx.try_iter().collect();
+        assert_eq!(
+            received,
+            vec![targets],
+            "adopt_restored_state must push ALL restored targets, in order — \
+             not just the first entry"
+        );
     }
 
     /// The worker polls an atom for auto_reconnect. initialize() must mirror

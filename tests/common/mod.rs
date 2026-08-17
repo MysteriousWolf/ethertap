@@ -392,7 +392,10 @@ pub mod harness_util {
         *params.midi_out_targets.lock() = format!(r#"[{{"name":"{}","stable_id":null}}]"#, name);
         handles
             .device_change_tx
-            .send(Some(name))
+            .send(vec![ethertap::MidiTargetDescriptor {
+                name,
+                stable_id: None,
+            }])
             .expect("device_change send");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handles

@@ -838,7 +838,7 @@ fn midi_bridge_cleared_device_disconnects() {
     // Clear the device selection.
     handles
         .device_change_tx
-        .send(None)
+        .send(Vec::new())
         .expect("device_change send");
 
     // Wait for the worker to process the disconnect.
@@ -874,7 +874,10 @@ fn midi_bridge_nonexistent_device_stays_disconnected() {
     // Request a device name that is guaranteed not to exist.
     handles
         .device_change_tx
-        .send(Some("EtherTap Nonexistent Port ZZZ_99_test".to_string()))
+        .send(vec![ethertap::MidiTargetDescriptor {
+            name: "EtherTap Nonexistent Port ZZZ_99_test".to_string(),
+            stable_id: None,
+        }])
         .expect("device_change send");
 
     // Give the worker time to attempt (and fail) the connect.

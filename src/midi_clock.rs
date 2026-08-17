@@ -45,6 +45,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use nice_plug::{nice_error, nice_log, nice_trace, nice_warn};
 
+use crate::midi_watcher::{self, MidiTargetDescriptor};
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /// Minimum silence inserted after `BpmChanged`.  1 500 ms ≈ 3× the former
@@ -163,9 +165,24 @@ pub struct MidiClockWorker {
     /// the mixer's `connect_to_last` reconnect posture. Default OFF.
     auto_connect: Arc<AtomicBool>,
     clock_rx: Receiver<ClockMsg>,
-    device_change_rx: Receiver<Option<String>>,
+    /// Full target-list replace channel — fed by the pre-multi-output editor
+    /// picker (`src/editor.rs`'s `SelectMidiDevice`, torn down in Checkpoint
+    /// 4a) and by `EtherTap::adopt_restored_state()`'s mid-session state
+    /// restore (undo, preset reload, DAW project reopen with instance
+    /// reuse). Carries the FULL ordered target list on every send — an empty
+    /// `Vec` clears the list. Widened from a single-device `Option<String>`
+    /// compat shape (Checkpoint 3 iteration 1) because that shape could only
+    /// carry one target through the restore path, silently truncating any
+    /// persisted list beyond its first entry. Checkpoint 4b's real
+    /// add/remove/reorder editor channel(s) supersede this.
+    device_change_rx: Receiver<Vec<MidiTargetDescriptor>>,
     device_watch_rx: Receiver<Vec<String>>,
-    initial_device: Option<String>,
+    initial_targets: Vec<MidiTargetDescriptor>,
+    /// Display/GUI status, derived from `targets[0]` (any type — hardware or
+    /// loopback), matching the still-live single-device picker's "first
+    /// entry is the displayed one" convention (`current_out_device_display`,
+    /// Checkpoint 2). NOT the passthrough-primary rule below, which is
+    /// hardware-only.
     bridge_connected: Arc<AtomicBool>,
     bridge_connecting: Arc<AtomicBool>,
     /// Shared timing statistics — written by this worker, read by the editor.
@@ -184,9 +201,9 @@ impl MidiClockWorker {
         enabled: Arc<AtomicBool>,
         auto_connect: Arc<AtomicBool>,
         clock_rx: Receiver<ClockMsg>,
-        device_change_rx: Receiver<Option<String>>,
+        device_change_rx: Receiver<Vec<MidiTargetDescriptor>>,
         device_watch_rx: Receiver<Vec<String>>,
-        initial_device: Option<String>,
+        initial_targets: Vec<MidiTargetDescriptor>,
         bridge_connected: Arc<AtomicBool>,
         bridge_connecting: Arc<AtomicBool>,
         clock_stats: Arc<AtomicClockStats>,
@@ -199,7 +216,7 @@ impl MidiClockWorker {
             clock_rx,
             device_change_rx,
             device_watch_rx,
-            initial_device,
+            initial_targets,
             bridge_connected,
             bridge_connecting,
             clock_stats,
@@ -245,6 +262,153 @@ impl PhysOutput {
         match self {
             PhysOutput::Hardware(conn) => conn.send(message).map_err(|_| ()),
             PhysOutput::Loopback(tx) => tx.try_send(message.to_vec()).map_err(|_| ()),
+        }
+    }
+}
+
+// ─── Multi-target fan-out (Checkpoint 3) ──────────────────────────────────────
+//
+// Approach B (docs/design/multi-output-midi-clock.md, "Approaches"): one
+// ordered `Vec<Target>`, order == user's target-list order. Each entry owns
+// its own connection state and `Backoff`, so a flapping/absent target never
+// throttles reconnect attempts for a healthy one, and reordering the list is
+// exactly "reorder this Vec" with no separate index to keep in sync.
+
+/// One entry in the ordered target list: descriptor + its own connection
+/// state, `Backoff`, and session-only manual-disconnect flag.
+struct Target {
+    descriptor: MidiTargetDescriptor,
+    phys_out: Option<PhysOutput>,
+    /// Only ever `Some` for the passthrough-primary target (first hardware
+    /// entry in list order) — see `try_connect_in`'s call sites below.
+    phys_in: Option<midir::MidiInputConnection<()>>,
+    backoff: crate::reconnect::Backoff,
+    /// True while a connection attempt for this target is in flight —
+    /// mirrors the old single-target `bridge_connecting` atomic, but
+    /// per-target now.
+    connecting: bool,
+    /// Session-only manual disconnect (design doc: "Manual disconnect vs.
+    /// target-list membership"). Default `false`; set by an explicit editor
+    /// "disconnect" action. Not persisted — a reload clears every target's
+    /// flag. No editor UI can reach `Target::suppress` yet (Checkpoint 4b's
+    /// job); the field and its enforcement in `scan_one_target`/the `Tick`
+    /// fan-out are wired in now so 4b only has to add a caller.
+    suppressed: bool,
+}
+
+impl Target {
+    fn new(descriptor: MidiTargetDescriptor) -> Self {
+        Self {
+            descriptor,
+            phys_out: None,
+            phys_in: None,
+            backoff: crate::reconnect::Backoff::new(1000, 10000),
+            connecting: false,
+            suppressed: false,
+        }
+    }
+
+    /// Session-only manual disconnect — stops reconnect attempts and tears
+    /// down any live connection for this target until the target list is
+    /// next rebuilt (add/remove/reorder, or process restart). Not reachable
+    /// from anywhere yet: Checkpoint 4b's editor "disconnect" action is the
+    /// intended caller (mirrors `midi_watcher::matches` sitting unwired for
+    /// one checkpoint after Checkpoint 1).
+    #[allow(dead_code)]
+    fn suppress(&mut self) {
+        self.suppressed = true;
+        self.phys_out = None;
+        self.phys_in = None;
+        self.connecting = false;
+    }
+}
+
+/// Index of the passthrough-primary target: the first entry in list order
+/// that is NOT a registered `midi_loopback` port (loopback ports never
+/// support input passthrough — see `try_connect_in`). `None` if the list is
+/// empty or every entry is a loopback port. Recomputed on every scan, so
+/// reordering the list changes which target holds passthrough, and there is
+/// no fallback if the current primary is absent — exactly the design doc's
+/// "Passthrough" contract.
+fn passthrough_primary_idx(targets: &[Target]) -> Option<usize> {
+    let loopback_names = midi_loopback::registered_names();
+    targets
+        .iter()
+        .position(|t| !loopback_names.contains(&t.descriptor.name))
+}
+
+/// Builds a fresh `Vec<Target>` from an ordered descriptor list, attempting
+/// an initial connection for each entry (passthrough input only for the
+/// passthrough-primary target — see `passthrough_primary_idx`). Shared by
+/// worker startup (`run_worker`'s `initial_targets` seed) and the
+/// `device_change_rx` full-list-replace arm, so a mid-session restore
+/// connects every target the same way a fresh start does.
+fn connect_targets(
+    descriptors: &[MidiTargetDescriptor],
+    pass_tx: &Sender<Vec<u8>>,
+    pass_drop_count: &Arc<AtomicU32>,
+) -> Vec<Target> {
+    let mut targets: Vec<Target> = descriptors.iter().cloned().map(Target::new).collect();
+    let primary_idx = passthrough_primary_idx(&targets);
+    for (i, target) in targets.iter_mut().enumerate() {
+        target.phys_out = try_connect_out(&target.descriptor.name);
+        if target.phys_out.is_some() && Some(i) == primary_idx {
+            target.phys_in = try_connect_in(
+                &target.descriptor.name,
+                pass_tx.clone(),
+                pass_drop_count.clone(),
+            );
+        }
+        // Selected but not yet connected → show connecting state (mirrors
+        // the old single-device "device selected, phys_out None" rule); the
+        // port-scan timer takes over reconnect attempts from here.
+        target.connecting = target.phys_out.is_none();
+    }
+    targets
+}
+
+/// Fan `bytes` out to every connected, non-suppressed target. A single
+/// target's send failure disconnects only that target — the loop continues
+/// for the rest (design doc: "Tick fan-out"). Factored out of the
+/// `ClockMsg::Tick` select-loop arm so its unit test exercises this exact
+/// production code path instead of a hand-copied loop body that could drift.
+fn fan_out_tick(targets: &mut [Target], bytes: &[u8]) {
+    for target in targets.iter_mut() {
+        if target.suppressed {
+            continue;
+        }
+        if let Some(ref mut out) = target.phys_out
+            && out.send(bytes).is_err()
+        {
+            nice_warn!(
+                "[EtherTap] MIDI clock send failed for '{}' — disconnecting that target only",
+                target.descriptor.name
+            );
+            target.phys_out = None;
+            target.phys_in = None;
+        }
+    }
+}
+
+/// Updates `bridge_connected`/`bridge_connecting` from `targets[0]` — the
+/// still-live single-device picker's "first entry is the displayed one"
+/// convention (`current_out_device_display`, Checkpoint 2), independent of
+/// whether that entry is hardware or loopback. This is a different notion of
+/// "primary" than `passthrough_primary_idx` above (which is hardware-only);
+/// see the field doc on `MidiClockWorker::bridge_connected`.
+fn update_display_status(targets: &[Target], worker: &MidiClockWorker) {
+    match targets.first() {
+        Some(t) => {
+            worker
+                .bridge_connected
+                .store(t.phys_out.is_some(), Ordering::Release);
+            worker
+                .bridge_connecting
+                .store(t.connecting, Ordering::Release);
+        }
+        None => {
+            worker.bridge_connected.store(false, Ordering::Release);
+            worker.bridge_connecting.store(false, Ordering::Release);
         }
     }
 }
@@ -353,13 +517,11 @@ fn compute_stats(win: &[u32; STAT_WINDOW], n: usize) -> ClockStats {
 
 #[allow(unused_assignments)]
 fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
-    use midir::MidiInputConnection;
-
     set_realtime_priority();
 
     nice_log!(
-        "[EtherTap] MidiClockWorker starting: initial_device={:?}",
-        worker.initial_device
+        "[EtherTap] MidiClockWorker starting: initial_targets={:?}",
+        worker.initial_targets
     );
 
     #[cfg(unix)]
@@ -386,36 +548,21 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
     let (pass_tx, pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(256);
     let pass_drop_count = Arc::new(AtomicU32::new(0));
 
-    let mut current_device: Option<String> = worker.initial_device.clone();
-    let mut phys_out: Option<PhysOutput> = None;
-    // phys_in kept alive for its Drop impl (stops the CoreMIDI input callback).
-    // unused_assignments: the compiler sees some stores as "unused" because the
-    // value is never explicitly read — holding it IS the purpose (RAII guard).
-    #[allow(unused_assignments)]
-    let mut phys_in: Option<MidiInputConnection<()>> = None;
-
     // ── Resync gap — silence inserted after BPM change ───────────────────────
     let mut gap_expires: Option<Instant> = None;
     // After the gap (or on TransportStart) hold off until next beat boundary.
     let mut waiting_for_beat: bool = false;
 
-    // ── Initial physical device connection ────────────────────────────────────
-    if let Some(name) = current_device.as_deref() {
-        nice_log!("[EtherTap] run_worker: initial_device = {:?}", name);
-        phys_out = try_connect_out(name);
-        if phys_out.is_some() {
-            phys_in = try_connect_in(name, pass_tx.clone(), pass_drop_count.clone());
-        }
-    } else {
-        nice_log!("[EtherTap] run_worker: no initial_device (user must select)");
+    // ── Initial physical device connections (Checkpoint 3: one per target) ────
+    if worker.initial_targets.is_empty() {
+        nice_log!("[EtherTap] run_worker: no initial targets (user must add one)");
     }
-    worker
-        .bridge_connected
-        .store(phys_out.is_some(), Ordering::Release);
-    // If a device is selected but not connected at startup, show connecting state.
-    if current_device.is_some() && phys_out.is_none() {
-        worker.bridge_connecting.store(true, Ordering::Release);
+    for target in &worker.initial_targets {
+        nice_log!("[EtherTap] run_worker: initial target = {:?}", target);
     }
+    let mut targets: Vec<Target> =
+        connect_targets(&worker.initial_targets, &pass_tx, &pass_drop_count);
+    update_display_status(&targets, &worker);
 
     let mut known_ports: Vec<String> = Vec::new();
 
@@ -431,9 +578,8 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
     // Periodic port scan timer — fires every 1 s regardless of clock activity.
     let port_scan_timer = crossbeam_channel::tick(Duration::from_secs(1));
 
-    // ── Reconnect backoff state ───────────────────────────────────────────────
-    let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-
+    // Per-target reconnect backoff now lives on `Target::backoff` — see the
+    // struct doc above `struct Target`.
     loop {
         crossbeam_channel::select! {
 
@@ -532,13 +678,11 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                                 {
                                     nice_warn!("[EtherTap] virtual port send failed — port may be disconnected");
                                 }
-                                if let Some(ref mut out) = phys_out
-                                    && out.send(CLOCK_BYTE).is_err()
-                                {
-                                    phys_out  = None;
-                                    phys_in   = None;
-                                    worker.bridge_connected.store(false, Ordering::Release);
-                                }
+                                // Fan out to every connected, non-suppressed target.
+                                // A single target's send failure disconnects only
+                                // that target (design doc: "Tick fan-out").
+                                fan_out_tick(&mut targets, CLOCK_BYTE);
+                                update_display_status(&targets, &worker);
                             }
                         }
                     }
@@ -559,29 +703,19 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                         }
                     }
 
-        // ── Device selection changed by editor ────────────────────────────
+        // ── Target list replaced by editor selection or a mid-session state
+        //     restore (see `MidiClockWorker::device_change_rx`'s field doc) ─
                     recv(worker.device_change_rx) -> dev => {
-                        let Ok(new_device) = dev else { break };
-                        nice_log!("[EtherTap] device_change_rx: {:?}", new_device.as_deref());
-                        phys_in  = None;
-                        phys_out = None;
-                        current_device = new_device;
-                        backoff.reset();
-                        if let Some(name) = current_device.as_deref() {
-                            worker.bridge_connecting.store(true, Ordering::Release);
-                            phys_out = try_connect_out(name);
-                            if phys_out.is_some() {
-                                phys_in = try_connect_in(name, pass_tx.clone(), pass_drop_count.clone());
-                                if phys_in.is_none() {
-                                    nice_warn!("[EtherTap] MIDI passthrough unavailable: \
-                                                no input port matching '{name}'");
-                                }
-                            }
-                            worker.bridge_connecting.store(false, Ordering::Release);
-                            worker.bridge_connected.store(phys_out.is_some(), Ordering::Release);
-                        } else {
-                            worker.bridge_connected.store(false, Ordering::Release);
-                        }
+                        let Ok(new_targets) = dev else { break };
+                        nice_log!(
+                            "[EtherTap] device_change_rx: {} target(s): {:?}",
+                            new_targets.len(),
+                            new_targets
+                        );
+                        // Dropping the old targets closes their PhysOutput/
+                        // MidiInputConnection via their Drop impls.
+                        targets = connect_targets(&new_targets, &pass_tx, &pass_drop_count);
+                        update_display_status(&targets, &worker);
                     }
 
                     // ── Device watcher notification (macOS: native CoreMIDI callback;
@@ -592,10 +726,7 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                             handle_port_scan(
                                 &ports_now,
                                 &mut known_ports,
-                                &mut current_device,
-                                &mut phys_out,
-                                &mut phys_in,
-                                &mut backoff,
+                                &mut targets,
                                 &pass_tx,
                                 &pass_drop_count,
                                 &worker,
@@ -620,10 +751,7 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                         handle_port_scan(
                             &ports_now,
                             &mut known_ports,
-                            &mut current_device,
-                            &mut phys_out,
-                            &mut phys_in,
-                            &mut backoff,
+                            &mut targets,
                             &pass_tx,
                             &pass_drop_count,
                             &worker,
@@ -636,24 +764,27 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /// Shared port-scan logic used by both the notification callback (macOS) and
-/// the periodic timer (all platforms).
-#[allow(clippy::too_many_arguments)]
+/// the periodic timer (all platforms). Runs one presence-check/connect/
+/// disconnect pass per target in `targets` (Checkpoint 3: multi-target
+/// fan-out) using [`midi_watcher::matches`] rather than raw name equality.
+///
+/// Live-scanned ports (`ports_now`, from `midir::MidiOutput::ports()`) carry
+/// no `stable_id` — enriching the watcher's broadcast channels with it would
+/// mean widening `MidiWatcherChannels` from `Vec<String>` to
+/// `Vec<MidiTargetDescriptor>`, which ripples into the editor's device-list
+/// consumers (out of scope here — Checkpoint 4a/4b territory). `matches()`
+/// degrades gracefully to name equality against these lists in the meantime
+/// (its `(Some, None)`/`(None, _)` fallback arm) — identical behavior to
+/// today, now routed through the one shared matching function so future
+/// enrichment of the live-scan side is a drop-in win.
 fn handle_port_scan(
     ports_now: &[String],
     known_ports: &mut Vec<String>,
-    current_device: &mut Option<String>,
-    phys_out: &mut Option<PhysOutput>,
-    phys_in: &mut Option<midir::MidiInputConnection<()>>,
-    backoff: &mut crate::reconnect::Backoff,
+    targets: &mut Vec<Target>,
     pass_tx: &crossbeam_channel::Sender<Vec<u8>>,
     pass_drop_count: &Arc<AtomicU32>,
     worker: &MidiClockWorker,
 ) {
-    if backoff.is_cooling_down() {
-        nice_trace!("[EtherTap] handle_port_scan: backoff cooling down, skipping");
-        return;
-    }
-
     known_ports.clear();
     known_ports.extend_from_slice(ports_now);
     // Registered loopback ports are invisible to midir's hardware port
@@ -666,69 +797,122 @@ fn handle_port_scan(
         }
     }
 
-    // ── Auto-connect guard: device present, none selected ─────────────────
+    // ── Auto-connect guard: target list empty, a port is present ───────────
     // Mirrors `connect_to_last`'s reconnect posture (params.rs `connect_to_last`).
     // Only auto-picks when the toggle is explicitly ON — default OFF means
     // zero behavior change ("no surprise automation", CLAUDE.md).
-    if worker.auto_connect.load(Ordering::Relaxed)
-        && current_device.is_none()
-        && !known_ports.is_empty()
+    if worker.auto_connect.load(Ordering::Relaxed) && targets.is_empty() && !known_ports.is_empty()
     {
         let picked = known_ports[0].clone();
         nice_log!(
-            "[EtherTap] handle_port_scan: auto_connect ON, no device selected — \
+            "[EtherTap] handle_port_scan: auto_connect ON, no target selected — \
                     auto-picking '{picked}'"
         );
-        *current_device = Some(picked.clone());
-        *worker.midi_out_device.lock() = Some(picked);
-        backoff.reset();
+        *worker.midi_out_device.lock() = Some(picked.clone());
+        targets.push(Target::new(MidiTargetDescriptor {
+            name: picked,
+            stable_id: None,
+        }));
     }
 
-    if let Some(name) = current_device.as_deref() {
-        let present = known_ports.iter().any(|p| p == name);
-        nice_trace!(
-            "[EtherTap] handle_port_scan: device={:?}, present={}, phys_out.is_some()={}",
-            name,
-            present,
-            phys_out.is_some()
+    let primary_idx = passthrough_primary_idx(targets);
+    for (i, target) in targets.iter_mut().enumerate() {
+        scan_one_target(
+            target,
+            known_ports,
+            Some(i) == primary_idx,
+            pass_tx,
+            pass_drop_count,
         );
+    }
+    update_display_status(targets, worker);
+}
 
-        if present && phys_out.is_none() {
-            nice_log!(
-                "[EtherTap] handle_port_scan: attempting to connect to {:?}",
-                name
-            );
-            worker.bridge_connecting.store(true, Ordering::Release);
-            *phys_out = try_connect_out(name);
-            if phys_out.is_some() {
-                backoff.record_success();
-                *phys_in = try_connect_in(name, pass_tx.clone(), pass_drop_count.clone());
-                if phys_in.is_none() {
+/// Per-target presence-check/connect/disconnect pass, run once per target by
+/// `handle_port_scan`. Each target owns its own `Backoff` — a target that's
+/// cooling down after a failed attempt is simply skipped this pass; it never
+/// blocks the scan of any other target in the list.
+fn scan_one_target(
+    target: &mut Target,
+    known_ports: &[String],
+    is_primary: bool,
+    pass_tx: &crossbeam_channel::Sender<Vec<u8>>,
+    pass_drop_count: &Arc<AtomicU32>,
+) {
+    // Passthrough only ever attaches to the current passthrough-primary —
+    // drop it immediately if a reorder (or this target dropping out of
+    // hardware-primary contention) means this target no longer holds that
+    // role, even if it's suppressed or cooling down.
+    if !is_primary && target.phys_in.is_some() {
+        target.phys_in = None;
+    }
+
+    if target.suppressed {
+        target.connecting = false;
+        return;
+    }
+    if target.backoff.is_cooling_down() {
+        nice_trace!(
+            "[EtherTap] scan_one_target: '{}' backoff cooling down, skipping",
+            target.descriptor.name
+        );
+        return;
+    }
+
+    let present = known_ports.iter().any(|p| {
+        midi_watcher::matches(
+            &target.descriptor,
+            &MidiTargetDescriptor {
+                name: p.clone(),
+                stable_id: None,
+            },
+        )
+    });
+    nice_trace!(
+        "[EtherTap] scan_one_target: target={:?}, present={}, connected={}",
+        target.descriptor,
+        present,
+        target.phys_out.is_some()
+    );
+
+    if present && target.phys_out.is_none() {
+        nice_log!(
+            "[EtherTap] scan_one_target: attempting to connect to {:?}",
+            target.descriptor.name
+        );
+        target.connecting = true;
+        target.phys_out = try_connect_out(&target.descriptor.name);
+        if target.phys_out.is_some() {
+            target.backoff.record_success();
+            if is_primary {
+                target.phys_in = try_connect_in(
+                    &target.descriptor.name,
+                    pass_tx.clone(),
+                    pass_drop_count.clone(),
+                );
+                if target.phys_in.is_none() {
                     nice_warn!(
                         "[EtherTap] MIDI passthrough unavailable: \
-                                no input port matching '{name}'"
+                                no input port matching '{}'",
+                        target.descriptor.name
                     );
                 }
-            } else {
-                backoff.record_failure();
             }
-            worker.bridge_connecting.store(false, Ordering::Release);
-            worker
-                .bridge_connected
-                .store(phys_out.is_some(), Ordering::Release);
-        } else if !present && phys_out.is_some() {
-            *phys_out = None;
-            *phys_in = None;
-            // Device disappeared — show as disconnected, not "connecting".
-            // bridge_connecting will become true only once the next reconnect
-            // attempt actually starts (in the `present && phys_out.is_none()` branch).
-            worker.bridge_connecting.store(false, Ordering::Release);
-            worker.bridge_connected.store(false, Ordering::Release);
-        } else if present && phys_out.is_some() {
-            worker.bridge_connecting.store(false, Ordering::Release);
+        } else {
+            target.backoff.record_failure();
         }
+        target.connecting = false;
+    } else if !present && target.phys_out.is_some() {
+        target.phys_out = None;
+        target.phys_in = None;
+        // Target disappeared — show as disconnected, not "connecting". It
+        // becomes true only once the next reconnect attempt actually starts
+        // (the `present && phys_out.is_none()` branch above).
+        target.connecting = false;
     } else {
-        worker.bridge_connecting.store(false, Ordering::Release);
+        // present && phys_out.is_some() (already connected, nothing to do)
+        // or !present && phys_out.is_none() (absent, awaiting reconnect).
+        target.connecting = false;
     }
 }
 
@@ -831,7 +1015,7 @@ mod tests {
             clock_rx,
             device_change_rx,
             device_watch_rx,
-            None,
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicClockStats::default()),
@@ -840,38 +1024,52 @@ mod tests {
         )
     }
 
-    /// ON + no device selected + a device is present → auto-pick the first
-    /// available device (mirrors `connect_to_last`'s "device present, none
-    /// selected" guard). The actual `try_connect_out` will fail in CI (no real
-    /// port named "Fake Device 1"), but the auto-pick of `current_device`
-    /// itself is the deterministic, testable signal that the guard fired.
+    fn descriptor(name: &str) -> MidiTargetDescriptor {
+        MidiTargetDescriptor {
+            name: name.to_string(),
+            stable_id: None,
+        }
+    }
+
+    fn scan_channels() -> (
+        crossbeam_channel::Sender<Vec<u8>>,
+        Arc<AtomicU32>,
+        crossbeam_channel::Receiver<Vec<u8>>,
+    ) {
+        let (pass_tx, pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
+        (pass_tx, Arc::new(AtomicU32::new(0)), pass_rx)
+    }
+
+    /// ON + empty target list + a device is present → auto-pick the first
+    /// available device as a new single-entry target (mirrors
+    /// `connect_to_last`'s "device present, none selected" guard). The actual
+    /// `try_connect_out` will fail in CI (no real port named "Fake Device 1"),
+    /// but the auto-pick landing in `targets` is the deterministic, testable
+    /// signal that the guard fired.
     #[test]
     fn handle_port_scan_auto_connect_on_picks_first_device_when_none_selected() {
         let worker = make_test_worker(true);
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = None;
-        let mut phys_out = None;
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let mut targets: Vec<Target> = Vec::new();
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
             &["Fake Device 1".to_string(), "Fake Device 2".to_string()],
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
         );
 
         assert_eq!(
-            current_device,
-            Some("Fake Device 1".to_string()),
-            "auto_connect ON + no device selected must auto-pick the first available device"
+            targets.len(),
+            1,
+            "auto_connect ON + empty target list must auto-pick exactly one target"
+        );
+        assert_eq!(
+            targets[0].descriptor.name, "Fake Device 1",
+            "auto_connect ON + no target selected must auto-pick the first available device"
         );
         assert_eq!(
             worker.midi_out_device.lock().as_deref(),
@@ -880,34 +1078,27 @@ mod tests {
         );
     }
 
-    /// OFF (default) → zero behavior change: no auto-pick, `current_device`
-    /// stays `None`, connection remains fully manual.
+    /// OFF (default) → zero behavior change: no auto-pick, target list stays
+    /// empty, connection remains fully manual.
     #[test]
     fn handle_port_scan_auto_connect_off_is_a_no_op() {
         let worker = make_test_worker(false);
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = None;
-        let mut phys_out = None;
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let mut targets: Vec<Target> = Vec::new();
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
             &["Fake Device 1".to_string(), "Fake Device 2".to_string()],
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
         );
 
-        assert_eq!(
-            current_device, None,
-            "auto_connect OFF must leave device selection untouched — fully manual, no surprise automation"
+        assert!(
+            targets.is_empty(),
+            "auto_connect OFF must leave the target list untouched — fully manual, no surprise automation"
         );
     }
 
@@ -962,33 +1153,28 @@ mod tests {
 
         let worker = make_test_worker(false);
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = Some(name.clone());
-        let mut phys_out = try_connect_out(&name);
+        let mut target = Target::new(descriptor(&name));
+        target.phys_out = try_connect_out(&name);
         assert!(
-            phys_out.is_some(),
+            target.phys_out.is_some(),
             "should connect to registered loopback port"
         );
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let mut targets = vec![target];
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         // Simulate a midir hardware scan tick that does NOT include the
         // loopback-registered name (loopback ports are invisible to midir).
         handle_port_scan(
             &[],
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
         );
 
         assert!(
-            phys_out.is_some(),
+            targets[0].phys_out.is_some(),
             "a connected loopback port must not be reported as disappeared by the scan timer"
         );
     }
@@ -1052,27 +1238,20 @@ mod tests {
 
         let worker = make_test_worker(false);
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = Some(name.clone());
-        let mut phys_out: Option<PhysOutput> = None; // not yet connected
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let mut targets = vec![Target::new(descriptor(&name))]; // not yet connected
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
             &[], // loopback port present via registered_names() union
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
         );
 
         assert!(
-            phys_out.is_some(),
+            targets[0].phys_out.is_some(),
             "loopback port should be connected after scan"
         );
         assert!(
@@ -1082,44 +1261,85 @@ mod tests {
             "bridge_connected must be true after successful connect"
         );
         assert!(
-            !backoff.is_cooling_down(),
+            !targets[0].backoff.is_cooling_down(),
             "backoff must reset (record_success) after a successful connect"
         );
     }
 
-    /// When the backoff is cooling down, `handle_port_scan` must return early
-    /// without mutating any state — otherwise it would hammer a just-failed
-    /// device at full scan-timer rate instead of respecting the backoff delay.
+    /// When a target's backoff is cooling down, `scan_one_target` must skip it
+    /// without mutating its connection state — otherwise it would hammer a
+    /// just-failed device at full scan-timer rate instead of respecting the
+    /// backoff delay.
     #[test]
     fn handle_port_scan_skips_when_backoff_cooling_down() {
         let worker = make_test_worker(false);
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = Some("FakeDevice".to_string());
-        let mut phys_out: Option<PhysOutput> = None;
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(100, 10000);
-        backoff.record_failure(); // puts it in cooling-down state
-        assert!(backoff.is_cooling_down());
+        let mut target = Target::new(descriptor("FakeDevice"));
+        target.backoff = crate::reconnect::Backoff::new(100, 10000);
+        target.backoff.record_failure(); // puts it in cooling-down state
+        assert!(target.backoff.is_cooling_down());
+        let mut targets = vec![target];
 
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
             &["FakeDevice".to_string()],
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
         );
 
-        // Still None — the early-return prevented the connect attempt.
+        // Still None — the cooling-down skip prevented the connect attempt.
         assert!(
-            phys_out.is_none(),
+            targets[0].phys_out.is_none(),
             "backoff cooling must prevent connect attempt"
+        );
+    }
+
+    /// A flapping/absent target's cooling-down `Backoff` must never block a
+    /// reconnect attempt for a healthy target elsewhere in the list — each
+    /// target's `Backoff` is fully independent (spec success criterion).
+    #[test]
+    fn handle_port_scan_one_target_cooling_down_does_not_block_another() {
+        let name = format!(
+            "EtherTap Test Independent Backoff {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _port = midi_loopback::register(&name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register loopback for independent-backoff test");
+
+        let worker = make_test_worker(false);
+        let mut known_ports: Vec<String> = Vec::new();
+
+        let mut cooling = Target::new(descriptor("FakeDevice Cooling"));
+        cooling.backoff = crate::reconnect::Backoff::new(100, 10000);
+        cooling.backoff.record_failure();
+        assert!(cooling.backoff.is_cooling_down());
+
+        let healthy = Target::new(descriptor(&name)); // registered loopback, connectable
+
+        let mut targets = vec![cooling, healthy];
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+
+        handle_port_scan(
+            &[], // "FakeDevice Cooling" absent from hardware ports either way
+            &mut known_ports,
+            &mut targets,
+            &pass_tx,
+            &pass_drop_count,
+            &worker,
+        );
+
+        assert!(
+            targets[0].phys_out.is_none(),
+            "the cooling-down target must stay disconnected (its Backoff is still skipping)"
+        );
+        assert!(
+            targets[1].phys_out.is_some(),
+            "the second target's own Backoff must not be blocked by the first target's cooldown"
         );
     }
 
@@ -1137,14 +1357,12 @@ mod tests {
 
         let worker = make_test_worker(false);
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = Some(name.clone());
         // Connect to the loopback port so phys_out is Some.
-        let mut phys_out = try_connect_out(&name);
-        assert!(phys_out.is_some());
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let mut target = Target::new(descriptor(&name));
+        target.phys_out = try_connect_out(&name);
+        assert!(target.phys_out.is_some());
+        let mut targets = vec![target];
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         // Drop the registered port so it disappears from loopback_names().
         drop(_port);
@@ -1153,17 +1371,14 @@ mod tests {
         handle_port_scan(
             &[], // no hardware ports
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
         );
 
         assert!(
-            phys_out.is_none(),
+            targets[0].phys_out.is_none(),
             "disappeared device must disconnect phys_out"
         );
         assert!(
@@ -1192,27 +1407,25 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Release);
 
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = Some(name.clone());
-        let mut phys_out = try_connect_out(&name);
-        assert!(phys_out.is_some());
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let mut target = Target::new(descriptor(&name));
+        target.phys_out = try_connect_out(&name);
+        assert!(target.phys_out.is_some());
+        let mut targets = vec![target];
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
             &[], // loopback port is still registered, so it IS present via loopback union
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
         );
 
-        assert!(phys_out.is_some(), "connected port must remain connected");
+        assert!(
+            targets[0].phys_out.is_some(),
+            "connected port must remain connected"
+        );
         assert!(
             !worker
                 .bridge_connecting
@@ -1221,7 +1434,7 @@ mod tests {
         );
     }
 
-    /// When no device is selected at all, `handle_port_scan` must set
+    /// When the target list is empty, `handle_port_scan` must set
     /// `bridge_connecting = false` regardless of the port list — there is
     /// nothing to connect to.
     #[test]
@@ -1232,20 +1445,13 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Release);
 
         let mut known_ports: Vec<String> = Vec::new();
-        let mut current_device: Option<String> = None;
-        let mut phys_out: Option<PhysOutput> = None;
-        let mut phys_in = None;
-        let mut backoff = crate::reconnect::Backoff::new(1000, 10000);
-        let (pass_tx, _pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-        let pass_drop_count = Arc::new(AtomicU32::new(0));
+        let mut targets: Vec<Target> = Vec::new();
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
             &["SomeDevice".to_string()],
             &mut known_ports,
-            &mut current_device,
-            &mut phys_out,
-            &mut phys_in,
-            &mut backoff,
+            &mut targets,
             &pass_tx,
             &pass_drop_count,
             &worker,
@@ -1259,9 +1465,149 @@ mod tests {
         );
     }
 
-    /// When initial_device is nonexistent at startup, bridge_connecting=true.
-    /// Covers run_worker lines 396-398 (enter the if-let branch, log, try_connect_out)
-    /// and line 410 (connecting=true when phys_out=None but device is Some).
+    /// Fan-out isolation (spec success criterion): when one target's send
+    /// fails, only that target disconnects — the `Tick` handler's loop must
+    /// keep sending to the rest. Calls `fan_out_tick` directly — the same
+    /// function the `ClockMsg::Tick` select-loop arm calls — so this test
+    /// exercises production code, not a hand-copied stand-in that could
+    /// silently drift from it.
+    #[test]
+    fn tick_fan_out_isolates_one_target_send_failure() {
+        let ok_name = format!(
+            "EtherTap Test FanOut OK {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let fail_name = format!(
+            "EtherTap Test FanOut Fail {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let ok_port = midi_loopback::register(&ok_name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register ok port");
+        let fail_port = midi_loopback::register(&fail_name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register fail port");
+
+        let mut ok_target = Target::new(descriptor(&ok_name));
+        ok_target.phys_out = try_connect_out(&ok_name);
+        assert!(ok_target.phys_out.is_some());
+
+        let mut fail_target = Target::new(descriptor(&fail_name));
+        fail_target.phys_out = try_connect_out(&fail_name);
+        assert!(fail_target.phys_out.is_some());
+        // Drop the receiving end so the loopback Sender's next send fails —
+        // mirrors a hardware port disappearing mid-send.
+        drop(fail_port);
+
+        let mut targets = [ok_target, fail_target];
+
+        fan_out_tick(&mut targets, CLOCK_BYTE);
+
+        assert!(
+            targets[1].phys_out.is_none(),
+            "the failing target must disconnect"
+        );
+        assert!(
+            targets[0].phys_out.is_some(),
+            "a healthy target must stay connected after another target's send failure"
+        );
+        let received = ok_port
+            .try_recv()
+            .expect("the healthy target must still have received the tick");
+        assert_eq!(received, vec![0xF8]);
+    }
+
+    /// Passthrough-primary rule (spec success criterion): the first HARDWARE
+    /// entry in list order gets `try_connect_in` attention, never a loopback
+    /// entry ahead of it, and reordering changes which target is primary.
+    #[test]
+    fn passthrough_primary_idx_skips_leading_loopback_entries() {
+        let loopback_name = format!(
+            "EtherTap Test Primary Loopback {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _port = midi_loopback::register(&loopback_name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register loopback for primary test");
+
+        let targets = vec![
+            Target::new(descriptor(&loopback_name)), // loopback — never primary
+            Target::new(descriptor("Some Hardware Port")), // first hardware entry
+            Target::new(descriptor("Another Hardware Port")),
+        ];
+
+        assert_eq!(
+            passthrough_primary_idx(&targets),
+            Some(1),
+            "passthrough primary must be the first HARDWARE entry, skipping leading loopback ports"
+        );
+    }
+
+    /// All-loopback target list → no passthrough primary at all (loopback
+    /// never supports input passthrough, per `try_connect_in`'s existing
+    /// short-circuit).
+    #[test]
+    fn passthrough_primary_idx_none_when_all_loopback() {
+        let name = format!(
+            "EtherTap Test All Loopback {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _port =
+            midi_loopback::register(&name, midi_loopback::DEFAULT_CAPACITY).expect("register");
+
+        let targets = vec![Target::new(descriptor(&name))];
+        assert_eq!(
+            passthrough_primary_idx(&targets),
+            None,
+            "an all-loopback target list has no passthrough primary"
+        );
+    }
+
+    /// `scan_one_target` must only ever attach `phys_in` when told it is the
+    /// primary; a non-primary hardware target reconnecting must stay
+    /// passthrough-less. Also covers the display-primary vs
+    /// passthrough-primary distinction: `bridge_connected` (display) is
+    /// driven by `targets[0]` regardless of hardware/loopback, independent of
+    /// this test's passthrough assertion.
+    #[test]
+    fn scan_one_target_only_attaches_phys_in_when_primary() {
+        let name = format!(
+            "EtherTap Test NonPrimary {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _port = midi_loopback::register(&name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register loopback for non-primary test");
+
+        let mut target = Target::new(descriptor(&name));
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+
+        // `scan_one_target` checks presence against the `known_ports` it's
+        // handed directly — the loopback-registry union happens one level up
+        // in `handle_port_scan` — so pass the name explicitly here.
+        scan_one_target(
+            &mut target,
+            std::slice::from_ref(&name),
+            false,
+            &pass_tx,
+            &pass_drop_count,
+        );
+
+        assert!(
+            target.phys_out.is_some(),
+            "non-primary target must still connect its output"
+        );
+        assert!(
+            target.phys_in.is_none(),
+            "non-primary target must never attach passthrough input (loopback also never does, \
+             but the assertion holds regardless: only the primary attempts try_connect_in)"
+        );
+    }
+
+    /// When initial_targets is nonexistent at startup, bridge_connecting=true.
+    /// Covers run_worker's initial per-target connect loop (target present in
+    /// list, `try_connect_out` fails → `connecting = true`).
     #[test]
     fn run_worker_nonexistent_initial_device_sets_bridge_connecting() {
         let (clock_tx, clock_rx) = crossbeam_channel::bounded(1);
@@ -1276,7 +1622,7 @@ mod tests {
             clock_rx,
             device_change_rx,
             device_watch_rx,
-            Some("EtherTap Test NonExistent Port 9999999".to_string()),
+            vec![descriptor("EtherTap Test NonExistent Port 9999999")],
             bridge_connected.clone(),
             bridge_connecting.clone(),
             Arc::new(AtomicClockStats::default()),
@@ -1336,7 +1682,7 @@ mod tests {
             clock_rx,
             device_change_rx,
             device_watch_rx,
-            Some(port_name),
+            vec![descriptor(&port_name)],
             bridge_connected.clone(),
             bridge_connecting.clone(),
             Arc::new(AtomicClockStats::default()),

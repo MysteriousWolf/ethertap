@@ -38,7 +38,10 @@ fn clock_ticks_reach_loopback_sink_with_zero_drops() {
     *params.midi_out_targets.lock() = format!(r#"[{{"name":"{}","stable_id":null}}]"#, sink_name);
     handles
         .device_change_tx
-        .send(Some(sink_name.clone()))
+        .send(vec![ethertap::MidiTargetDescriptor {
+            name: sink_name.clone(),
+            stable_id: None,
+        }])
         .expect("device change channel");
 
     // The worker connects asynchronously; wait for the bridge before counting.

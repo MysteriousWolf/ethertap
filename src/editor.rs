@@ -711,8 +711,9 @@ pub struct EditorData {
     /// results.  Background scan threads discard their results if this changed.
     pub scan_generation: Arc<AtomicU64>,
     pub cmd_tx: crossbeam_channel::Sender<NetworkCommand>,
-    /// Notifies the MIDI clock worker when the user changes the output device.
-    pub device_change_tx: crossbeam_channel::Sender<Option<String>>,
+    /// Notifies the MIDI clock worker of a full target-list replace when the
+    /// user changes the output device.
+    pub device_change_tx: crossbeam_channel::Sender<Vec<crate::midi_watcher::MidiTargetDescriptor>>,
     /// GUI-visible write-through target for the MIDI clock worker's
     /// auto-connect pick (mirrors `connected_device`'s worker→GUI pattern).
     /// Read as an override on top of the persisted `midi_out_targets` field
@@ -1052,7 +1053,7 @@ impl EtherTapEditor {
                 };
                 *data.params.midi_out_targets.lock() =
                     serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
-                let _ = data.device_change_tx.try_send(device);
+                let _ = data.device_change_tx.try_send(targets);
                 self.show_midi_picker = false;
             }
             Message::ScanTargets => {
