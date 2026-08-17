@@ -176,6 +176,15 @@ pub struct MidiClockWorker {
     /// persisted list beyond its first entry. Checkpoint 4b's real
     /// add/remove/reorder editor channel(s) supersede this.
     device_change_rx: Receiver<Vec<MidiTargetDescriptor>>,
+    /// Session-only manual-disconnect channel (Checkpoint 4b). The editor's
+    /// "disconnect" action sends the descriptor of the target to suppress —
+    /// deliberately NOT `device_change_rx`, whose full-list-replace semantics
+    /// would make "disconnect but keep in list" indistinguishable from
+    /// "remove". Matched against the live target list via
+    /// [`midi_watcher::matches`] and calls `Target::suppress()` on the first
+    /// match; does not touch the persisted `midi_out_targets` field (design
+    /// doc: "Manual disconnect vs. target-list membership").
+    disconnect_rx: Receiver<MidiTargetDescriptor>,
     device_watch_rx: Receiver<Vec<String>>,
     initial_targets: Vec<MidiTargetDescriptor>,
     /// Display/GUI status, derived from `targets[0]` (any type — hardware or
@@ -202,6 +211,7 @@ impl MidiClockWorker {
         auto_connect: Arc<AtomicBool>,
         clock_rx: Receiver<ClockMsg>,
         device_change_rx: Receiver<Vec<MidiTargetDescriptor>>,
+        disconnect_rx: Receiver<MidiTargetDescriptor>,
         device_watch_rx: Receiver<Vec<String>>,
         initial_targets: Vec<MidiTargetDescriptor>,
         bridge_connected: Arc<AtomicBool>,
@@ -215,6 +225,7 @@ impl MidiClockWorker {
             auto_connect,
             clock_rx,
             device_change_rx,
+            disconnect_rx,
             device_watch_rx,
             initial_targets,
             bridge_connected,
@@ -310,11 +321,9 @@ impl Target {
 
     /// Session-only manual disconnect — stops reconnect attempts and tears
     /// down any live connection for this target until the target list is
-    /// next rebuilt (add/remove/reorder, or process restart). Not reachable
-    /// from anywhere yet: Checkpoint 4b's editor "disconnect" action is the
-    /// intended caller (mirrors `midi_watcher::matches` sitting unwired for
-    /// one checkpoint after Checkpoint 1).
-    #[allow(dead_code)]
+    /// next rebuilt (add/remove/reorder, or process restart). Reached from
+    /// the `disconnect_rx` select-loop arm below — the editor's "disconnect"
+    /// action (Checkpoint 4b).
     fn suppress(&mut self) {
         self.suppressed = true;
         self.phys_out = None;
@@ -339,25 +348,87 @@ fn passthrough_primary_idx(targets: &[Target]) -> Option<usize> {
 
 /// Builds a fresh `Vec<Target>` from an ordered descriptor list, attempting
 /// an initial connection for each entry (passthrough input only for the
-/// passthrough-primary target — see `passthrough_primary_idx`). Shared by
-/// worker startup (`run_worker`'s `initial_targets` seed) and the
-/// `device_change_rx` full-list-replace arm, so a mid-session restore
-/// connects every target the same way a fresh start does.
+/// passthrough-primary target — see `passthrough_primary_idx`). Used by
+/// worker startup (`run_worker`'s `initial_targets` seed), where there is no
+/// prior live state to preserve. `merge_targets` below is the counterpart
+/// for a mid-session list replace, which must NOT rebuild targets that are
+/// still present — see its doc for why.
 fn connect_targets(
     descriptors: &[MidiTargetDescriptor],
     pass_tx: &Sender<Vec<u8>>,
     pass_drop_count: &Arc<AtomicU32>,
 ) -> Vec<Target> {
-    let mut targets: Vec<Target> = descriptors.iter().cloned().map(Target::new).collect();
+    merge_targets(Vec::new(), descriptors, pass_tx, pass_drop_count)
+}
+
+/// Replaces the live target list with a new ordered descriptor list,
+/// preserving each surviving target's live state (`suppressed`, `phys_out`,
+/// `backoff`, `connecting`) instead of rebuilding it from scratch.
+///
+/// `connect_targets` (a full rebuild via `Target::new()`) is only correct
+/// when there is no prior state — worker startup. Calling it from the
+/// `device_change_rx` full-list-replace arm on every add/remove/reorder was
+/// a bug: it always produced fresh `Target`s with `suppressed = false`,
+/// silently clearing a session-only manual disconnect (`Target::suppress()`)
+/// on a target the editor action never touched, and dropping/reconnecting
+/// already-connected targets that didn't move. A target here "survives" if
+/// [`midi_watcher::matches`] finds it in `old_targets` — matched entries are
+/// moved into their new list position as-is; new descriptors with no match
+/// get a fresh `Target::new()`; old targets with no match in the new list
+/// are dropped (tearing down their connections via `Drop`).
+///
+/// Passthrough input is re-evaluated after the merge since reordering can
+/// move which entry is passthrough-primary (`passthrough_primary_idx`): the
+/// new primary gets `phys_in` connected if not already, and any non-primary
+/// entry that still holds a stale `phys_in` (moved off primary by a
+/// reorder) has it dropped.
+fn merge_targets(
+    mut old_targets: Vec<Target>,
+    descriptors: &[MidiTargetDescriptor],
+    pass_tx: &Sender<Vec<u8>>,
+    pass_drop_count: &Arc<AtomicU32>,
+) -> Vec<Target> {
+    let mut targets: Vec<Target> = descriptors
+        .iter()
+        .map(|d| {
+            match old_targets
+                .iter()
+                .position(|t| midi_watcher::matches(&t.descriptor, d))
+            {
+                Some(pos) => {
+                    let mut existing = old_targets.remove(pos);
+                    existing.descriptor = d.clone();
+                    existing
+                }
+                None => Target::new(d.clone()),
+            }
+        })
+        .collect();
+    // Any remaining `old_targets` have no match in the new list — dropping
+    // them here tears down their connections via `Target`'s field `Drop`
+    // impls, same as the old full-rebuild behavior.
+    drop(old_targets);
+
     let primary_idx = passthrough_primary_idx(&targets);
     for (i, target) in targets.iter_mut().enumerate() {
-        target.phys_out = try_connect_out(&target.descriptor.name);
-        if target.phys_out.is_some() && Some(i) == primary_idx {
-            target.phys_in = try_connect_in(
-                &target.descriptor.name,
-                pass_tx.clone(),
-                pass_drop_count.clone(),
-            );
+        if target.suppressed {
+            // Manual disconnect stays in effect across a list replace that
+            // doesn't touch this target — no reconnect attempt.
+            continue;
+        }
+        if target.phys_out.is_none() {
+            target.phys_out = try_connect_out(&target.descriptor.name);
+        }
+        if Some(i) == primary_idx {
+            if target.phys_out.is_some() && target.phys_in.is_none() {
+                target.phys_in = try_connect_in(
+                    &target.descriptor.name,
+                    pass_tx.clone(),
+                    pass_drop_count.clone(),
+                );
+            }
+        } else if target.phys_in.is_some() {
+            target.phys_in = None;
         }
         // Selected but not yet connected → show connecting state (mirrors
         // the old single-device "device selected, phys_out None" rule); the
@@ -712,10 +783,30 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                             new_targets.len(),
                             new_targets
                         );
-                        // Dropping the old targets closes their PhysOutput/
+                        // Merge (not rebuild) — preserves live state (incl.
+                        // `suppressed`) for targets still present; see
+                        // `merge_targets`'s doc for why a full rebuild here
+                        // was a bug. Old targets with no match in the new
+                        // list are dropped, closing their PhysOutput/
                         // MidiInputConnection via their Drop impls.
-                        targets = connect_targets(&new_targets, &pass_tx, &pass_drop_count);
+                        targets = merge_targets(targets, &new_targets, &pass_tx, &pass_drop_count);
                         update_display_status(&targets, &worker);
+                    }
+
+                    // ── Session-only manual disconnect (editor "disconnect" action) ──
+                    recv(worker.disconnect_rx) -> desc => {
+                        if let Ok(target_desc) = desc
+                            && let Some(target) = targets
+                                .iter_mut()
+                                .find(|t| midi_watcher::matches(&t.descriptor, &target_desc))
+                        {
+                            nice_log!(
+                                "[EtherTap] disconnect_rx: suppressing '{}' for this session",
+                                target.descriptor.name
+                            );
+                            target.suppress();
+                            update_display_status(&targets, &worker);
+                        }
                     }
 
                     // ── Device watcher notification (macOS: native CoreMIDI callback;
@@ -1008,12 +1099,14 @@ mod tests {
     fn make_test_worker(auto_connect: bool) -> MidiClockWorker {
         let (_clock_tx, clock_rx) = crossbeam_channel::bounded(1);
         let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
+        let (_disc_tx, disconnect_rx) = crossbeam_channel::bounded(1);
         let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
         MidiClockWorker::new(
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(auto_connect)),
             clock_rx,
             device_change_rx,
+            disconnect_rx,
             device_watch_rx,
             Vec::new(),
             Arc::new(AtomicBool::new(false)),
@@ -1038,6 +1131,107 @@ mod tests {
     ) {
         let (pass_tx, pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
         (pass_tx, Arc::new(AtomicU32::new(0)), pass_rx)
+    }
+
+    /// `Target::suppress()` (Checkpoint 4b's disconnect action) must tear
+    /// down any live connection and mark the target so `scan_one_target`
+    /// skips it on the next pass, without the caller needing to remove it
+    /// from the list — session-only, distinct from `remove_target` in
+    /// `src/editor.rs`.
+    #[test]
+    fn target_suppress_clears_connection_state_and_sets_flag() {
+        let mut target = Target::new(descriptor("FakeDevice"));
+        target.connecting = true;
+        target.suppress();
+        assert!(target.suppressed);
+        assert!(target.phys_out.is_none());
+        assert!(target.phys_in.is_none());
+        assert!(!target.connecting);
+    }
+
+    /// Reproduces the Checkpoint-4b-review bug: the `device_change_rx` arm
+    /// used to call `connect_targets` (a full rebuild via `Target::new()`)
+    /// on every add/remove/reorder, which always resets `suppressed = false`
+    /// — silently clearing a session-only manual disconnect on a target the
+    /// editor action never touched. `merge_targets` must carry `suppressed`
+    /// forward for any target still present in the new list.
+    #[test]
+    fn merge_targets_preserves_suppressed_flag_for_untouched_target() {
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+        let a = descriptor("Target A");
+        let b = descriptor("Target B");
+        let mut old_targets = vec![Target::new(a.clone()), Target::new(b.clone())];
+        old_targets[0].suppress(); // user disconnected A this session
+
+        // Simulate an unrelated list edit (e.g. reordering B) reaching the
+        // worker via `device_change_tx` — A is untouched by the editor
+        // action but its index/neighbors change.
+        let new_list = vec![b.clone(), a.clone()];
+        let merged = merge_targets(old_targets, &new_list, &pass_tx, &pass_drop_count);
+
+        let target_a = merged
+            .iter()
+            .find(|t| t.descriptor.name == "Target A")
+            .expect("Target A must still be present after the merge");
+        assert!(
+            target_a.suppressed,
+            "disconnect suppression must survive an unrelated list edit, not just a reload"
+        );
+        assert!(
+            target_a.phys_out.is_none(),
+            "a suppressed target must not reconnect as a side effect of merging in an unrelated edit"
+        );
+    }
+
+    /// Counterpart to the above: a genuinely new descriptor (no match in the
+    /// prior target list) must still get fresh `Target::new()` state —
+    /// `suppressed = false` — the merge must not accidentally suppress new
+    /// adds.
+    #[test]
+    fn merge_targets_assigns_fresh_unsuppressed_state_to_new_descriptor() {
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+        let a = descriptor("Target A");
+        let old_targets = vec![Target::new(a.clone())];
+
+        let c = descriptor("Target C");
+        let new_list = vec![a.clone(), c.clone()];
+        let merged = merge_targets(old_targets, &new_list, &pass_tx, &pass_drop_count);
+
+        let target_c = merged
+            .iter()
+            .find(|t| t.descriptor.name == "Target C")
+            .expect("newly-added Target C must be present after the merge");
+        assert!(
+            !target_c.suppressed,
+            "a genuinely new target must start unsuppressed (fresh Target::new() behavior)"
+        );
+    }
+
+    /// Same root-cause bug class as the suppressed-flag case above: a full
+    /// rebuild also spuriously drops-and-reconnects an already-connected
+    /// target that never moved out of the list, just because some other
+    /// entry was added/removed/reordered around it.
+    #[test]
+    fn merge_targets_preserves_phys_out_for_untouched_connected_target() {
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+        let (loop_tx, _loop_rx) = crossbeam_channel::bounded::<Vec<u8>>(4);
+        let a = descriptor("Target A");
+        let b = descriptor("Target B");
+        let mut old_targets = vec![Target::new(a.clone()), Target::new(b.clone())];
+        old_targets[0].phys_out = Some(PhysOutput::Loopback(loop_tx));
+
+        // Reorder — A's list index changes even though A itself is untouched.
+        let new_list = vec![b.clone(), a.clone()];
+        let merged = merge_targets(old_targets, &new_list, &pass_tx, &pass_drop_count);
+
+        let target_a = merged
+            .iter()
+            .find(|t| t.descriptor.name == "Target A")
+            .expect("Target A must still be present after the merge");
+        assert!(
+            target_a.phys_out.is_some(),
+            "an already-connected target that didn't move must keep its live connection across a merge"
+        );
     }
 
     /// ON + empty target list + a device is present → auto-pick the first
@@ -1612,6 +1806,7 @@ mod tests {
     fn run_worker_nonexistent_initial_device_sets_bridge_connecting() {
         let (clock_tx, clock_rx) = crossbeam_channel::bounded(1);
         let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
+        let (_disc_tx, disconnect_rx) = crossbeam_channel::bounded(1);
         let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
         let bridge_connected = Arc::new(AtomicBool::new(false));
         let bridge_connecting = Arc::new(AtomicBool::new(false));
@@ -1621,6 +1816,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             clock_rx,
             device_change_rx,
+            disconnect_rx,
             device_watch_rx,
             vec![descriptor("EtherTap Test NonExistent Port 9999999")],
             bridge_connected.clone(),
@@ -1672,6 +1868,7 @@ mod tests {
 
         let (clock_tx, clock_rx) = crossbeam_channel::bounded(1);
         let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
+        let (_disc_tx, disconnect_rx) = crossbeam_channel::bounded(1);
         let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
         let bridge_connected = Arc::new(AtomicBool::new(false));
         let bridge_connecting = Arc::new(AtomicBool::new(false));
@@ -1681,6 +1878,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             clock_rx,
             device_change_rx,
+            disconnect_rx,
             device_watch_rx,
             vec![descriptor(&port_name)],
             bridge_connected.clone(),
@@ -1706,6 +1904,77 @@ mod tests {
         assert!(
             bc.load(std::sync::atomic::Ordering::Acquire),
             "bridge_connected must be true when initial device is connectable"
+        );
+
+        drop(clock_tx);
+        let _ = handle.join();
+    }
+
+    /// End-to-end: a real `disconnect_rx` send reaches `Target::suppress()`
+    /// inside `run_worker`'s select loop and flips `bridge_connected` to
+    /// false — the concrete path Checkpoint 4b's editor "disconnect" action
+    /// depends on, not just the pure `Target::suppress()` unit above.
+    #[test]
+    fn run_worker_disconnect_rx_suppresses_the_display_primary_target() {
+        let port_name = format!(
+            "EtherTap Test DisconnectRx {} {:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _port = midi_loopback::register(&port_name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register loopback port");
+
+        let (clock_tx, clock_rx) = crossbeam_channel::bounded(1);
+        let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
+        let (disconnect_tx, disconnect_rx) = crossbeam_channel::bounded(1);
+        let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
+        let bridge_connected = Arc::new(AtomicBool::new(false));
+        let bridge_connecting = Arc::new(AtomicBool::new(false));
+
+        let worker = MidiClockWorker::new(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            clock_rx,
+            device_change_rx,
+            disconnect_rx,
+            device_watch_rx,
+            vec![descriptor(&port_name)],
+            bridge_connected.clone(),
+            bridge_connecting.clone(),
+            Arc::new(AtomicClockStats::default()),
+            24,
+            Arc::new(parking_lot::Mutex::new(None)),
+        );
+
+        let bc = bridge_connected.clone();
+        let handle = std::thread::spawn(move || worker.run());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if bc.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            bc.load(std::sync::atomic::Ordering::Acquire),
+            "precondition: target must be connected before disconnecting it"
+        );
+
+        disconnect_tx
+            .send(descriptor(&port_name))
+            .expect("disconnect_rx must still be open");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !bc.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            !bc.load(std::sync::atomic::Ordering::Acquire),
+            "bridge_connected must flip false once disconnect_rx suppresses the target"
         );
 
         drop(clock_tx);

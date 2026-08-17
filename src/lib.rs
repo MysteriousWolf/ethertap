@@ -74,6 +74,11 @@ pub struct EtherTap {
     /// `adopt_restored_state()` — see its doc for why a full-list replace is
     /// required rather than a single-device compat shape).
     device_change_tx: crossbeam_channel::Sender<Vec<midi_watcher::MidiTargetDescriptor>>,
+    /// Session-only manual-disconnect channel (Checkpoint 4b) — the editor's
+    /// per-target "disconnect" action sends the descriptor to suppress here;
+    /// distinct from `device_change_tx` because a full-list-replace would be
+    /// indistinguishable from "remove" (see `MidiClockWorker::disconnect_rx`).
+    disconnect_tx: crossbeam_channel::Sender<midi_watcher::MidiTargetDescriptor>,
 
     /// GUI-visible device selection — write-through target the MIDI clock
     /// worker's auto-connect pick writes into (mirrors `last_device`'s
@@ -288,6 +293,8 @@ impl Default for EtherTap {
             crossbeam_channel::bounded::<midi_clock::ClockMsg>(256);
         let (device_change_tx, device_change_rx) =
             crossbeam_channel::bounded::<Vec<midi_watcher::MidiTargetDescriptor>>(16);
+        let (disconnect_tx, disconnect_rx) =
+            crossbeam_channel::bounded::<midi_watcher::MidiTargetDescriptor>(16);
         let midi_bridge_connected = Arc::new(AtomicBool::new(false));
         let midi_bridge_connecting = Arc::new(AtomicBool::new(false));
         let midi_clock_stats = Arc::new(midi_clock::AtomicClockStats::default());
@@ -350,6 +357,7 @@ impl Default for EtherTap {
             params.midi_auto_connect_atom.clone(),
             midi_clock_rx,
             device_change_rx,
+            disconnect_rx,
             midi_watch.worker_rx,
             initial_targets,
             midi_bridge_connected.clone(),
@@ -369,6 +377,7 @@ impl Default for EtherTap {
             status_rx,
             midi_clock_tx,
             device_change_tx,
+            disconnect_tx,
             midi_out_device_autopick,
             conn_status,
             tx_activity_ts,
@@ -1392,6 +1401,7 @@ impl EtherTap {
             midi_clock_stats: self.midi_clock_stats.clone(),
             midi_clock_drop_count: self.midi_clock_drop_count.clone(),
             device_change_tx: self.device_change_tx.clone(),
+            disconnect_tx: self.disconnect_tx.clone(),
             midi_bridge_connected: self.midi_bridge_connected.clone(),
         }
     }
@@ -1414,6 +1424,9 @@ pub struct TestHandles {
     /// Notifies the MIDI clock worker of a full target-list replace (same
     /// channel the editor's device picker uses).
     pub device_change_tx: crossbeam_channel::Sender<Vec<midi_watcher::MidiTargetDescriptor>>,
+    /// Session-only manual-disconnect channel (same channel the editor's
+    /// per-target "disconnect" action uses).
+    pub disconnect_tx: crossbeam_channel::Sender<midi_watcher::MidiTargetDescriptor>,
     /// True while the worker holds an open connection to the selected output.
     pub midi_bridge_connected: Arc<AtomicBool>,
 }

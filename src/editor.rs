@@ -403,6 +403,96 @@ fn classify_available_devices<'a>(
     (recently_used, new_devices)
 }
 
+// ─── MIDI target-list mutation helpers (Checkpoint 4b) ─────────────────────
+// Pure, unit-testable list-mutation logic backing the add/remove/reorder
+// actions wired into `update()` below — kept out of the widget tree so it can
+// be tested without standing up an iced runtime, same rationale as the
+// Checkpoint 4a classification helpers above.
+
+/// Appends a newly-scanned device (design doc's state (e)) to the end of the
+/// target list — "position-append" order, matching the old single-device
+/// picker's add behavior. `stable_id` is left `None`: live-scanned port names
+/// carry no stable ID today (see `handle_port_scan`'s doc in
+/// `src/midi_clock.rs` — enriching the watcher broadcast is out of this
+/// checkpoint's scope), so this mirrors the same degrade-to-name-only
+/// behavior already in place everywhere else a target is constructed from a
+/// live scan result.
+fn add_target(
+    mut targets: Vec<crate::midi_watcher::MidiTargetDescriptor>,
+    name: &str,
+) -> Vec<crate::midi_watcher::MidiTargetDescriptor> {
+    targets.push(crate::midi_watcher::MidiTargetDescriptor {
+        name: name.to_string(),
+        stable_id: None,
+    });
+    targets
+}
+
+/// Removes the target at `index`, if present. Out-of-range indices are a
+/// no-op rather than a panic — the index is derived from a render-time
+/// snapshot, so a race against a concurrent list mutation (e.g. two rapid
+/// clicks) must degrade gracefully, not crash the editor.
+fn remove_target(
+    mut targets: Vec<crate::midi_watcher::MidiTargetDescriptor>,
+    index: usize,
+) -> Vec<crate::midi_watcher::MidiTargetDescriptor> {
+    if index < targets.len() {
+        targets.remove(index);
+    }
+    targets
+}
+
+/// Swaps the entry at `index` with its predecessor ("move up" — toward
+/// position 0, i.e. toward passthrough-primary). No-op at the start of the
+/// list or for an out-of-range index.
+fn move_target_up(
+    mut targets: Vec<crate::midi_watcher::MidiTargetDescriptor>,
+    index: usize,
+) -> Vec<crate::midi_watcher::MidiTargetDescriptor> {
+    if index > 0 && index < targets.len() {
+        targets.swap(index - 1, index);
+    }
+    targets
+}
+
+/// Swaps the entry at `index` with its successor ("move down"). No-op at the
+/// end of the list or for an out-of-range index.
+fn move_target_down(
+    mut targets: Vec<crate::midi_watcher::MidiTargetDescriptor>,
+    index: usize,
+) -> Vec<crate::midi_watcher::MidiTargetDescriptor> {
+    if index + 1 < targets.len() {
+        targets.swap(index, index + 1);
+    }
+    targets
+}
+
+/// Deserializes the persisted `midi_out_targets` JSON, fail-open to an empty
+/// list on malformed input — same posture as `current_out_device_display`
+/// and `parse_midi_out_targets` (`src/lib.rs`).
+fn current_targets(targets_json: &str) -> Vec<crate::midi_watcher::MidiTargetDescriptor> {
+    serde_json::from_str(targets_json).unwrap_or_default()
+}
+
+/// Dual write-through for every add/remove/reorder action (spec: "write-
+/// through to Checkpoint 2's persisted field on every add/remove/reorder"):
+/// serializes `targets` into the persisted `midi_out_targets` field AND
+/// pushes the full replaced list to the worker via `device_change_tx` —
+/// mirrors the old `SelectMidiDevice` handler's write-through
+/// (`parse_midi_out_targets()`'s "persisted field is source of truth"
+/// pattern, `src/lib.rs`). Session-only disconnect (`DisconnectMidiTarget`)
+/// deliberately does NOT call this — see its `update()` arm.
+fn write_through_targets(
+    data: &EditorData,
+    targets: Vec<crate::midi_watcher::MidiTargetDescriptor>,
+) {
+    let json = serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
+    *data.params.midi_out_targets.lock() = json;
+    if data.device_change_tx.try_send(targets).is_err() {
+        nice_warn!("[EtherTap] editor: target-list update dropped (worker channel full)");
+    }
+}
+
 // ─── Bounded-width MIDI clock stat formatters ────────────────────────────────
 // Real hardware jitter tops out around 10ms; the dummy/mock backend used in
 // tests can emit pathological 6-digit µs jitter. Formatting raw µs/ms values
@@ -812,14 +902,16 @@ pub struct EditorData {
     /// results.  Background scan threads discard their results if this changed.
     pub scan_generation: Arc<AtomicU64>,
     pub cmd_tx: crossbeam_channel::Sender<NetworkCommand>,
-    /// Notifies the MIDI clock worker of a full target-list replace. Still
-    /// load-bearing on the `src/lib.rs` side (`adopt_restored_state()`'s
-    /// mid-session restore push), but unused from the editor since
-    /// Checkpoint 4a tore down the old picker's `SelectMidiDevice` write-
-    /// through — the new target-list modal is read-only until Checkpoint 4b
-    /// wires real add/remove/reorder handlers through this same channel.
-    #[allow(dead_code)]
+    /// Notifies the MIDI clock worker of a full target-list replace. Used by
+    /// both `src/lib.rs`'s `adopt_restored_state()` (mid-session restore
+    /// push) and the editor's add/remove/reorder target-list actions
+    /// (Checkpoint 4b) — each sends the FULL updated list, mirroring
+    /// `parse_midi_out_targets()`'s "persisted field is source of truth"
+    /// pattern.
     pub device_change_tx: crossbeam_channel::Sender<Vec<crate::midi_watcher::MidiTargetDescriptor>>,
+    /// Session-only manual-disconnect channel (Checkpoint 4b) — see
+    /// `EtherTap::disconnect_tx`'s field doc in `src/lib.rs`.
+    pub disconnect_tx: crossbeam_channel::Sender<crate::midi_watcher::MidiTargetDescriptor>,
     /// GUI-visible write-through target for the MIDI clock worker's
     /// auto-connect pick (mirrors `connected_device`'s worker→GUI pattern).
     /// Read as an override on top of the persisted `midi_out_targets` field
@@ -954,6 +1046,7 @@ pub(crate) fn create_editor(plugin: &crate::EtherTap) -> Option<Box<dyn Editor>>
         scan_generation: plugin.scan_generation.clone(),
         cmd_tx: plugin.cmd_tx.clone(),
         device_change_tx: plugin.device_change_tx.clone(),
+        disconnect_tx: plugin.disconnect_tx.clone(),
         midi_out_device_autopick: plugin.midi_out_device_autopick.clone(),
         midi_bridge_connected: plugin.midi_bridge_connected.clone(),
         midi_bridge_connecting: plugin.midi_bridge_connecting.clone(),
@@ -1013,9 +1106,23 @@ enum Message {
     ToggleMidiAutoConnect,
     /// Set MIDI clock pulses per quarter note.
     SetClockPpq(Ppq),
-    /// Open/close the MIDI target-list modal dialog (Checkpoint 4a: read-only
-    /// render — add/remove/reorder handlers land in Checkpoint 4b).
+    /// Open/close the MIDI target-list modal dialog.
     ToggleMidiTargets,
+    /// Add a newly-scanned device (name) to the persisted target list —
+    /// appended at the end (position-append), same order convention the old
+    /// single-device picker used.
+    AddMidiTarget(String),
+    /// Remove the target at this index from the persisted list.
+    RemoveMidiTarget(usize),
+    /// Session-only manual disconnect for the target at this index — does
+    /// NOT touch the persisted list (design doc: "Manual disconnect vs.
+    /// target-list membership").
+    DisconnectMidiTarget(usize),
+    /// Move the target at this index one position toward index 0
+    /// (passthrough-primary).
+    MoveMidiTargetUp(usize),
+    /// Move the target at this index one position away from index 0.
+    MoveMidiTargetDown(usize),
     ScanTargets,
     /// Fired periodically via the `on_frame_stream` subscription; gated to 5 s.
     OnFrame,
@@ -1156,6 +1263,37 @@ impl EtherTapEditor {
             }
             Message::ToggleMidiTargets => {
                 self.show_midi_targets = !self.show_midi_targets;
+            }
+            Message::AddMidiTarget(name) => {
+                let targets = current_targets(&data.params.midi_out_targets.lock());
+                write_through_targets(data, add_target(targets, &name));
+            }
+            Message::RemoveMidiTarget(index) => {
+                let targets = current_targets(&data.params.midi_out_targets.lock());
+                write_through_targets(data, remove_target(targets, index));
+            }
+            Message::DisconnectMidiTarget(index) => {
+                // Session-only — reads the current list to resolve the
+                // descriptor at `index`, but deliberately does NOT write
+                // through to the persisted field: disconnect must not
+                // survive a reload (design doc: "Manual disconnect vs.
+                // target-list membership").
+                let targets = current_targets(&data.params.midi_out_targets.lock());
+                if let Some(target) = targets.into_iter().nth(index)
+                    && data.disconnect_tx.try_send(target).is_err()
+                {
+                    nice_warn!(
+                        "[EtherTap] editor: DisconnectMidiTarget dropped (worker channel full)"
+                    );
+                }
+            }
+            Message::MoveMidiTargetUp(index) => {
+                let targets = current_targets(&data.params.midi_out_targets.lock());
+                write_through_targets(data, move_target_up(targets, index));
+            }
+            Message::MoveMidiTargetDown(index) => {
+                let targets = current_targets(&data.params.midi_out_targets.lock());
+                write_through_targets(data, move_target_down(targets, index));
             }
             Message::ScanTargets => {
                 self.show_scan_results = !self.show_scan_results;
@@ -1416,13 +1554,14 @@ impl EtherTapEditor {
                 .into();
         }
 
-        // ── MIDI target-list modal (Checkpoint 4a: read-only skeleton) ────
+        // ── MIDI target-list modal ─────────────────────────────────────────
         //
         // Overlaid full-window card, same frame-scoped-backdrop treatment as
         // the scan popup / old device picker it replaces. Two sections:
-        // ordered Targets (state icons a/b/c + passthrough-primary badge) and
-        // Available to add (recently-used / new). No add/remove/reorder
-        // handlers yet — Checkpoint 4b.
+        // ordered Targets (state icons a/b/c + passthrough-primary badge,
+        // up/down reorder, disconnect, remove) and Available to add
+        // (recently-used — non-interactive, no history source yet, F-3 /
+        // new — one-click add).
         if self.show_midi_targets {
             let last_update = data.midi_last_update_ts.load(Ordering::Relaxed);
             let (midi_status_str, midi_status_color) =
@@ -1482,6 +1621,7 @@ impl EtherTapEditor {
                         .color(PALETTE.text_dim),
                 );
             } else {
+                let last_index = targets.len() - 1;
                 for (i, target) in targets.iter().enumerate() {
                     // Only the display-primary entry (index 0) has live
                     // per-target status today (`bridge_connected`/
@@ -1507,6 +1647,37 @@ impl EtherTapEditor {
                             .push(hgap(6.0))
                             .push(t!("BRIDGE").size(7).color(PALETTE.accent));
                     }
+                    row = row.push(Space::new().width(Length::Fill));
+                    // Reorder — up/down-arrow buttons (no drag-and-drop primitive
+                    // exists in iced_widget 0.14.2 — design doc's resolved v1).
+                    let up_btn = Button::new(t!("\u{25b2}").size(8).color(PALETTE.text_dim))
+                        .style(ghost_btn_style)
+                        .padding([0, 3]);
+                    row = row.push(if i > 0 {
+                        up_btn.on_press(Message::MoveMidiTargetUp(i))
+                    } else {
+                        up_btn
+                    });
+                    let down_btn = Button::new(t!("\u{25bc}").size(8).color(PALETTE.text_dim))
+                        .style(ghost_btn_style)
+                        .padding([0, 3]);
+                    row = row.push(if i < last_index {
+                        down_btn.on_press(Message::MoveMidiTargetDown(i))
+                    } else {
+                        down_btn
+                    });
+                    row = row.push(hgap(2.0)).push(
+                        Button::new(t!("\u{23fb}").size(9).color(PALETTE.warn))
+                            .on_press(Message::DisconnectMidiTarget(i))
+                            .style(ghost_btn_style)
+                            .padding([0, 3]),
+                    );
+                    row = row.push(
+                        Button::new(t!("\u{2715}").size(9).color(PALETTE.err))
+                            .on_press(Message::RemoveMidiTarget(i))
+                            .style(ghost_btn_style)
+                            .padding([0, 3]),
+                    );
                     modal_col = modal_col.push(row.align_y(Alignment::Center));
                 }
             }
@@ -1548,12 +1719,21 @@ impl EtherTapEditor {
                 modal_col = modal_col.push(t!("\u{2014}").size(9).color(PALETTE.surface_border));
             } else {
                 for name in &new_devices {
+                    // Only newly-scanned devices (state e) get a working add
+                    // action this checkpoint — "recently used" (state d,
+                    // above) stays non-interactive until a device-history
+                    // data source exists (follow-up F-3).
                     modal_col = modal_col.push(
-                        Row::new()
-                            .push(t!("+").size(10).color(PALETTE.text_dim))
-                            .push(hgap(4.0))
-                            .push(t!(name.to_string()).size(9).color(PALETTE.text_dim))
-                            .align_y(Alignment::Center),
+                        Button::new(
+                            Row::new()
+                                .push(t!("+").size(10).color(PALETTE.text_dim))
+                                .push(hgap(4.0))
+                                .push(t!(name.to_string()).size(9).color(PALETTE.text))
+                                .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::AddMidiTarget(name.to_string()))
+                        .style(ghost_btn_style)
+                        .padding([1, 2]),
                     );
                 }
             }
@@ -2103,7 +2283,7 @@ impl EtherTapEditor {
         let device_selected = current_out_device.is_some();
 
         // MIDI picker button style depends on selection + connection state.
-        let midi_picker_kind = if !device_selected {
+        let midi_targets_btn_kind = if !device_selected {
             BtnKind::Disabled
         } else if bridge_connecting && !bridge_conn {
             BtnKind::Active
@@ -2210,7 +2390,7 @@ impl EtherTapEditor {
                         .align_y(Alignment::Center),
                 )
                 .on_press(Message::ToggleMidiTargets)
-                .style(ether_btn_style(midi_picker_kind))
+                .style(ether_btn_style(midi_targets_btn_kind))
                 .padding([4, 8])
                 .width(Length::Fill),
             )
@@ -3071,6 +3251,106 @@ mod tests {
         let (recently_used, new_devices) = classify_available_devices(&live, &[], &[]);
         assert!(recently_used.is_empty());
         assert_eq!(new_devices, vec!["A", "B"]);
+    }
+
+    // ── add/remove/reorder target-list mutation helpers (Checkpoint 4b) ────
+
+    fn td(name: &str) -> crate::midi_watcher::MidiTargetDescriptor {
+        crate::midi_watcher::MidiTargetDescriptor {
+            name: name.to_string(),
+            stable_id: None,
+        }
+    }
+
+    #[test]
+    fn add_target_appends_to_end_with_no_stable_id() {
+        let targets = vec![td("A")];
+        let result = add_target(targets, "B");
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[1].name, "B");
+        assert_eq!(result[1].stable_id, None);
+    }
+
+    #[test]
+    fn add_target_on_empty_list_becomes_sole_entry() {
+        let result = add_target(Vec::new(), "A");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, "A");
+    }
+
+    #[test]
+    fn remove_target_drops_the_indexed_entry_and_shifts_the_rest() {
+        let targets = vec![td("A"), td("B"), td("C")];
+        let result = remove_target(targets, 1);
+        assert_eq!(
+            result.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["A", "C"]
+        );
+    }
+
+    #[test]
+    fn remove_target_out_of_range_index_is_a_no_op() {
+        let targets = vec![td("A"), td("B")];
+        let result = remove_target(targets, 5);
+        assert_eq!(
+            result.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["A", "B"]
+        );
+    }
+
+    #[test]
+    fn move_target_up_swaps_with_predecessor() {
+        let targets = vec![td("A"), td("B"), td("C")];
+        let result = move_target_up(targets, 1);
+        assert_eq!(
+            result.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["B", "A", "C"]
+        );
+    }
+
+    #[test]
+    fn move_target_up_at_index_zero_is_a_no_op() {
+        let targets = vec![td("A"), td("B")];
+        let result = move_target_up(targets, 0);
+        assert_eq!(
+            result.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["A", "B"]
+        );
+    }
+
+    #[test]
+    fn move_target_up_changes_passthrough_primary() {
+        // Direct verification of the spec's success criterion: reordering
+        // the list changes which entry is position 0 (passthrough-primary),
+        // re-derived by `passthrough_primary_name` from the reordered list.
+        let targets = vec![td("Hardware A"), td("Hardware B")];
+        assert_eq!(passthrough_primary_name(&targets, &[]), Some("Hardware A"));
+        let reordered = move_target_up(targets, 1);
+        assert_eq!(
+            passthrough_primary_name(&reordered, &[]),
+            Some("Hardware B"),
+            "moving the second entry to position 0 must flip the passthrough-primary badge"
+        );
+    }
+
+    #[test]
+    fn move_target_down_swaps_with_successor() {
+        let targets = vec![td("A"), td("B"), td("C")];
+        let result = move_target_down(targets, 0);
+        assert_eq!(
+            result.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["B", "A", "C"]
+        );
+    }
+
+    #[test]
+    fn move_target_down_at_last_index_is_a_no_op() {
+        let targets = vec![td("A"), td("B")];
+        let result = move_target_down(targets, 1);
+        assert_eq!(
+            result.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["A", "B"]
+        );
     }
 
     // format_jitter_us must never render past its documented 7-char budget,
