@@ -133,6 +133,45 @@ impl BroadcastPlanner {
 /// when the runtime platform check picks the macOS (event-driven) branch.
 pub const POLL_INTERVAL_SECS: u64 = 2;
 
+// ─── Device identity ─────────────────────────────────────────────────────────
+
+/// A MIDI target's identity, as known to EtherTap.
+///
+/// `stable_id` is macOS-hardware-only (`coremidi::Destination::unique_id()`)
+/// — `midi_loopback` registry ports (name-keyed only) and non-macOS hardware
+/// (midir enumeration, no coremidi) always carry `stable_id: None`. This is a
+/// fallback to name-only matching, not a regression: today's matching is
+/// 100% name-based everywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiTargetDescriptor {
+    pub name: String,
+    pub stable_id: Option<u32>,
+}
+
+/// Matching algorithm used everywhere a target descriptor is checked against
+/// a live-scanned port: `stable_id` equality wins when both sides have one
+/// (survives OS renames); otherwise falls back to name equality.
+///
+/// Deliberately does NOT fall back to name equality when one side has a
+/// `stable_id` and the other doesn't disagree — see the `(Some, Some)` arm:
+/// two devices sharing a display name but carrying different `stable_id`s
+/// (e.g. two identical-model units swapped) must be treated as different
+/// devices, never silently matched on name alone (CLAUDE.md: "no surprise
+/// automation").
+///
+/// Not yet wired into any call site — `handle_port_scan`'s presence check
+/// (`src/midi_clock.rs`) still matches on raw `String` names today. That
+/// rewiring is Checkpoint 3's multi-target worker fan-out (see
+/// `docs/spec/multi-output-midi-clock.md`), out of scope here. `allow(dead_code)`
+/// until then, exercised directly by this module's unit tests in the meantime.
+#[allow(dead_code)]
+pub fn matches(target: &MidiTargetDescriptor, live: &MidiTargetDescriptor) -> bool {
+    match (target.stable_id, live.stable_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => target.name == live.name,
+    }
+}
+
 // ─── Public types ──────────────────────────────────────────────────────────────
 
 /// Channels for MIDI device list updates.
@@ -194,15 +233,34 @@ pub fn spawn() -> MidiWatcherChannels {
 
 // ─── macOS: CoreMIDI notification watcher ──────────────────────────────────────
 
-/// Enumerate CoreMIDI output destinations and return display names, filtering
-/// out the EtherTap virtual clock port.
+/// Enumerate CoreMIDI output destinations as [`MidiTargetDescriptor`]s
+/// (display name + stable `unique_id()`), filtering out the EtherTap virtual
+/// clock port.
 #[cfg(target_os = "macos")]
-fn enumerate_devices() -> Vec<String> {
+fn enumerate_target_descriptors() -> Vec<MidiTargetDescriptor> {
     use coremidi::Destinations;
     Destinations
         .into_iter()
-        .filter_map(|d| d.display_name())
-        .filter(|n| n != "EtherTap MIDI Clock")
+        .filter_map(|d| {
+            d.display_name().map(|name| MidiTargetDescriptor {
+                name,
+                stable_id: d.unique_id(),
+            })
+        })
+        .filter(|t| t.name != "EtherTap MIDI Clock")
+        .collect()
+}
+
+/// Enumerate CoreMIDI output destinations and return display names, filtering
+/// out the EtherTap virtual clock port. Existing `Vec<String>`-typed callers
+/// (the watcher's editor/worker broadcast channels) are unaffected by
+/// `enumerate_target_descriptors`'s richer identity — this stays a thin
+/// name-projection over it.
+#[cfg(target_os = "macos")]
+fn enumerate_devices() -> Vec<String> {
+    enumerate_target_descriptors()
+        .into_iter()
+        .map(|t| t.name)
         .collect()
 }
 
@@ -391,6 +449,76 @@ fn spawn_polling(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descriptor(name: &str, stable_id: Option<u32>) -> MidiTargetDescriptor {
+        MidiTargetDescriptor {
+            name: name.to_string(),
+            stable_id,
+        }
+    }
+
+    /// Both sides carry a `stable_id`: identity wins over name, in both
+    /// directions — a renamed device (same `stable_id`, different name)
+    /// still matches, and an identical name with a different `stable_id`
+    /// does NOT match.
+    #[test]
+    fn matches_prefers_stable_id_over_name() {
+        let renamed_but_same_device = descriptor("New Name", Some(42));
+        let original = descriptor("Old Name", Some(42));
+        assert!(
+            matches(&original, &renamed_but_same_device),
+            "same stable_id must match even when the display name changed (OS rename)"
+        );
+    }
+
+    /// Risk row from the spec: two identical-model devices swapped (same
+    /// display name, different `stable_id`) must be treated as a DIFFERENT
+    /// device, not silently matched on name — CLAUDE.md "no surprise
+    /// automation": EtherTap must never auto-rebind a saved target to a
+    /// different physical unit just because the name string matches.
+    #[test]
+    fn matches_rejects_name_match_with_different_stable_id() {
+        let saved_target = descriptor("Generic Mixer", Some(1));
+        let swapped_device = descriptor("Generic Mixer", Some(2));
+        assert!(
+            !matches(&saved_target, &swapped_device),
+            "identical name but differing stable_id must NOT match — treat as a different device"
+        );
+    }
+
+    /// Loopback ports and non-macOS hardware always carry `stable_id: None`
+    /// — matching must fall back to name equality (today's 100%-name-based
+    /// behavior), not treat the absence of an ID as a mismatch.
+    #[test]
+    fn matches_falls_back_to_name_when_stable_id_absent() {
+        let a = descriptor("Loopback Sink", None);
+        let b = descriptor("Loopback Sink", None);
+        assert!(
+            matches(&a, &b),
+            "both None: must fall back to name equality"
+        );
+
+        let c = descriptor("Other Sink", None);
+        assert!(
+            !matches(&a, &c),
+            "both None, differing names: must not match"
+        );
+    }
+
+    /// Asymmetric case: one side has a `stable_id` (e.g. a saved macOS
+    /// hardware target), the other doesn't (e.g. compared against a
+    /// loopback-style descriptor, or a live scan that failed to read the
+    /// property). Falls back to name equality rather than treating this as
+    /// an automatic mismatch or an automatic match.
+    #[test]
+    fn matches_falls_back_to_name_when_only_one_side_has_stable_id() {
+        let with_id = descriptor("Shared Name", Some(7));
+        let without_id = descriptor("Shared Name", None);
+        assert!(
+            matches(&with_id, &without_id),
+            "one side missing stable_id: falls back to name equality, names match here"
+        );
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
