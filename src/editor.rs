@@ -97,6 +97,19 @@ mod icon {
 /// Displayed in the device PickList when no physical device is selected.
 const MIDI_OUT_NONE: &str = "\u{2014} None \u{2014}";
 
+/// Prefix a raw device-name list with the `MIDI_OUT_NONE` sentinel and drop
+/// EtherTap's own virtual clock port, ready for display in the picker.
+fn midi_port_list(ports: &[String]) -> Vec<String> {
+    let mut list = vec![MIDI_OUT_NONE.to_string()];
+    list.extend(
+        ports
+            .iter()
+            .filter(|n| n.as_str() != "EtherTap MIDI Clock")
+            .cloned(),
+    );
+    list
+}
+
 // ─── Palette ─────────────────────────────────────────────────────────────────
 //
 // Edit ONLY the colour values inside `Palette::dark()` to restyle the entire
@@ -270,7 +283,7 @@ const SECTION_PAD: Padding = Padding {
     left: 6.0,
 };
 /// Title size of every section header (MIXER / EFFECTS / MIDI / SYNC).
-const SECTION_TITLE_SIZE: f32 = 9.0;
+const SECTION_TITLE_SIZE: f32 = 8.0;
 /// Uniform inset between `PluginFrame`'s hairline border and its content,
 /// applied on all 4 sides in both render paths.
 const PLUGIN_FRAME_PAD: f32 = 3.0;
@@ -300,6 +313,94 @@ fn current_out_device_display(
             serde_json::from_str(targets_json).unwrap_or_default();
         targets.into_iter().next().map(|t| t.name)
     })
+}
+
+// ─── MIDI target-list skeleton helpers (Checkpoint 4a) ────────────────────
+// Pure, unit-testable classification logic backing the read-only target-list
+// modal in `view()` — kept out of the widget tree so it can be tested without
+// standing up an iced runtime.
+
+/// Per-row state for the Targets section (design doc's state taxonomy,
+/// entries a/b/c — d/e apply to the separate "available to add" section).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetRowState {
+    /// (a) In target list, live status says connected.
+    Connected,
+    /// (b) In target list, live status says a connection attempt is in flight.
+    Connecting,
+    /// (c) In target list, no evidence it's connected — either genuinely
+    /// absent from the live port scan, or (documented simplification, see
+    /// this checkpoint's judgment-call notes) simply a row this checkpoint
+    /// has no live per-target status for yet.
+    Absent,
+}
+
+/// Classifies one Targets-section row. Only the display-primary entry
+/// (`is_primary_display`, i.e. list index 0 — matches the worker's
+/// `update_display_status` convention in `src/midi_clock.rs`) has live
+/// per-target status available today via `bridge_connected`/
+/// `bridge_connecting`; every other row falls back to `Absent` until richer
+/// per-target status plumbing exists.
+fn classify_target_row_state(
+    is_primary_display: bool,
+    bridge_connected: bool,
+    bridge_connecting: bool,
+) -> TargetRowState {
+    if !is_primary_display {
+        return TargetRowState::Absent;
+    }
+    if bridge_connected {
+        TargetRowState::Connected
+    } else if bridge_connecting {
+        TargetRowState::Connecting
+    } else {
+        TargetRowState::Absent
+    }
+}
+
+/// The passthrough-primary target's name: the first entry in list order that
+/// is not a registered `midi_loopback` port (mirrors
+/// `midi_clock::passthrough_primary_idx`'s rule, re-derived here from the
+/// editor's read-only view of the persisted target list since the worker
+/// doesn't expose the index itself). `None` if the list is empty or every
+/// entry is a loopback port.
+fn passthrough_primary_name<'a>(
+    targets: &'a [crate::midi_watcher::MidiTargetDescriptor],
+    loopback_names: &[String],
+) -> Option<&'a str> {
+    targets
+        .iter()
+        .find(|t| !loopback_names.contains(&t.name))
+        .map(|t| t.name.as_str())
+}
+
+/// Splits live-scanned devices not already in the target list into
+/// "recently used" (present in `history`) and "new" (not present in
+/// `history`) — design doc's states (d)/(e). `history` is a slice of
+/// previously-seen device names; the Checkpoint 4a call site currently always
+/// passes an empty slice — no persisted device-history data source exists yet
+/// in this codebase (out of this checkpoint's, and the spec's, scope to add).
+/// The split is real classification logic (testable, ready for a future
+/// history source) rather than a stub, so the "new" bucket degrades
+/// gracefully to "everything not yet targeted" in the meantime.
+fn classify_available_devices<'a>(
+    live: &'a [String],
+    targeted: &[String],
+    history: &[String],
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut recently_used = Vec::new();
+    let mut new_devices = Vec::new();
+    for name in live {
+        if targeted.iter().any(|t| t == name) {
+            continue;
+        }
+        if history.iter().any(|h| h == name) {
+            recently_used.push(name.as_str());
+        } else {
+            new_devices.push(name.as_str());
+        }
+    }
+    (recently_used, new_devices)
 }
 
 // ─── Bounded-width MIDI clock stat formatters ────────────────────────────────
@@ -711,8 +812,13 @@ pub struct EditorData {
     /// results.  Background scan threads discard their results if this changed.
     pub scan_generation: Arc<AtomicU64>,
     pub cmd_tx: crossbeam_channel::Sender<NetworkCommand>,
-    /// Notifies the MIDI clock worker of a full target-list replace when the
-    /// user changes the output device.
+    /// Notifies the MIDI clock worker of a full target-list replace. Still
+    /// load-bearing on the `src/lib.rs` side (`adopt_restored_state()`'s
+    /// mid-session restore push), but unused from the editor since
+    /// Checkpoint 4a tore down the old picker's `SelectMidiDevice` write-
+    /// through — the new target-list modal is read-only until Checkpoint 4b
+    /// wires real add/remove/reorder handlers through this same channel.
+    #[allow(dead_code)]
     pub device_change_tx: crossbeam_channel::Sender<Vec<crate::midi_watcher::MidiTargetDescriptor>>,
     /// GUI-visible write-through target for the MIDI clock worker's
     /// auto-connect pick (mirrors `connected_device`'s worker→GUI pattern).
@@ -726,6 +832,13 @@ pub struct EditorData {
     pub midi_last_update_ts: Arc<AtomicU64>,
     /// True once the initial MIDI device-list broadcast has landed.
     pub midi_has_update: Arc<AtomicBool>,
+    /// Most recently broadcast MIDI device list. Read synchronously at
+    /// editor construction to seed `midi_out_ports` immediately — the
+    /// watcher only rebroadcasts on the channel when the device list
+    /// actually changes, so a freshly (re)opened editor waiting on the
+    /// channel alone could sit empty indefinitely if nothing changed since
+    /// the last broadcast.
+    pub midi_last_devices: Arc<Mutex<Vec<String>>>,
     /// True when the worker has an active connection to the selected MIDI output.
     pub midi_bridge_connected: Arc<AtomicBool>,
     /// True while the worker is attempting to reconnect to the selected MIDI output.
@@ -830,6 +943,7 @@ pub(crate) fn create_editor(plugin: &crate::EtherTap) -> Option<Box<dyn Editor>>
         midi_device_rx: plugin.midi_device_rx.clone(),
         midi_last_update_ts: plugin.midi_last_update_ts.clone(),
         midi_has_update: plugin.midi_has_update.clone(),
+        midi_last_devices: plugin.midi_last_devices.clone(),
         compatible_slots: plugin.compatible_slots.clone(),
         occupied_slots: plugin.occupied_slots.clone(),
         slot_types: plugin.slot_types.clone(),
@@ -864,7 +978,7 @@ struct EtherTapEditor {
     nice_ctx: NiceGuiContext,
     /// Available MIDI output port names — first entry is always the sentinel.
     midi_out_ports: Vec<String>,
-    show_midi_picker: bool,
+    show_midi_targets: bool,
     show_scan_results: bool,
     /// ms-since-epoch when the last ScanTargets command was dispatched.
     last_scan_trigger_ms: u64,
@@ -899,10 +1013,9 @@ enum Message {
     ToggleMidiAutoConnect,
     /// Set MIDI clock pulses per quarter note.
     SetClockPpq(Ppq),
-    /// Open/close the MIDI device picker modal dialog.
-    ToggleMidiPicker,
-    /// Select a MIDI output device from the picker modal.
-    SelectMidiDevice(String),
+    /// Open/close the MIDI target-list modal dialog (Checkpoint 4a: read-only
+    /// render — add/remove/reorder handlers land in Checkpoint 4b).
+    ToggleMidiTargets,
     ScanTargets,
     /// Fired periodically via the `on_frame_stream` subscription; gated to 5 s.
     OnFrame,
@@ -925,11 +1038,17 @@ enum Message {
 impl EtherTapEditor {
     fn new(editor_state: EditorState<Arc<EditorData>>, nice_ctx: NiceGuiContext) -> Self {
         let init_bpm = f32::from_bits(editor_state.standalone_bpm.load(Ordering::Relaxed));
+        // Seed from the watcher's last-known list rather than starting empty:
+        // the watcher only rebroadcasts on its channel when the device list
+        // actually changes, so a freshly (re)opened editor waiting on that
+        // channel alone could sit empty forever if nothing has changed since
+        // the last broadcast.
+        let midi_out_ports = midi_port_list(&editor_state.midi_last_devices.lock());
         Self {
             editor_state,
             nice_ctx,
-            midi_out_ports: vec![MIDI_OUT_NONE.to_string()],
-            show_midi_picker: false,
+            midi_out_ports,
+            show_midi_targets: false,
             show_scan_results: false,
             last_scan_trigger_ms: 0,
             tap_times: VecDeque::new(),
@@ -1035,26 +1154,8 @@ impl EtherTapEditor {
                 setter.set_parameter(&data.params.midi_clock_ppq, ppq);
                 setter.end_set_parameter(&data.params.midi_clock_ppq);
             }
-            Message::ToggleMidiPicker => {
-                self.show_midi_picker = !self.show_midi_picker;
-            }
-            Message::SelectMidiDevice(name) => {
-                let device = if name == MIDI_OUT_NONE {
-                    None
-                } else {
-                    Some(name)
-                };
-                let targets: Vec<crate::midi_watcher::MidiTargetDescriptor> = match &device {
-                    Some(name) => vec![crate::midi_watcher::MidiTargetDescriptor {
-                        name: name.clone(),
-                        stable_id: None,
-                    }],
-                    None => Vec::new(),
-                };
-                *data.params.midi_out_targets.lock() =
-                    serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
-                let _ = data.device_change_tx.try_send(targets);
-                self.show_midi_picker = false;
+            Message::ToggleMidiTargets => {
+                self.show_midi_targets = !self.show_midi_targets;
             }
             Message::ScanTargets => {
                 self.show_scan_results = !self.show_scan_results;
@@ -1086,14 +1187,7 @@ impl EtherTapEditor {
                 // On macOS these arrive via CoreMIDI callback (no polling);
                 // on other platforms the watcher polls internally at 2 s.
                 while let Ok(ports) = data.midi_device_rx.try_recv() {
-                    let mut list = vec![MIDI_OUT_NONE.to_string()];
-                    list.extend(
-                        ports
-                            .iter()
-                            .filter(|n| n.as_str() != "EtherTap MIDI Clock")
-                            .cloned(),
-                    );
-                    self.midi_out_ports = list;
+                    self.midi_out_ports = midi_port_list(&ports);
                 }
                 // Drain MIDI clock drop counter written by the audio thread.
                 let drops = data.midi_clock_drop_count.swap(0, Ordering::Relaxed);
@@ -1238,12 +1332,12 @@ impl EtherTapEditor {
             let mut card_col = Column::new()
                 .push(
                     Row::new()
-                        .push(t!("DISCOVERED DEVICES").size(11).color(PALETTE.text))
+                        .push(t!("DISCOVERED DEVICES").size(10).color(PALETTE.text))
                         .push(hgap(10.0))
-                        .push(t!(status_str).size(9).color(status_color))
+                        .push(t!(status_str).size(8).color(status_color))
                         .push(Space::new().width(Length::Fill))
                         .push(
-                            Button::new(t!("\u{00d7}").size(16).color(PALETTE.text_dim))
+                            Button::new(t!("\u{00d7}").size(14).color(PALETTE.text_dim))
                                 .on_press(Message::ScanTargets)
                                 .style(ghost_btn_style)
                                 .padding([0, 4]),
@@ -1256,7 +1350,7 @@ impl EtherTapEditor {
             if scan_targets_snap.is_empty() && completed_ts == 0 {
                 card_col = card_col.push(
                     t!("Waiting for responses\u{2026}")
-                        .size(11)
+                        .size(10)
                         .color(PALETTE.text_dim),
                 );
             } else {
@@ -1272,8 +1366,8 @@ impl EtherTapEditor {
                     let addr_line = format!("{}  {}  {}", dev.ip, lat_str, path_str);
 
                     let mut entry = Column::new()
-                        .push(t!(name_line).size(11).color(PALETTE.text))
-                        .push(t!(addr_line).size(9).color(PALETTE.muted))
+                        .push(t!(name_line).size(10).color(PALETTE.text))
+                        .push(t!(addr_line).size(8).color(PALETTE.muted))
                         .spacing(2);
 
                     // Alt IPs — dimmer than the preferred route.
@@ -1282,7 +1376,7 @@ impl EtherTapEditor {
                             alt_lat.map_or("\u{2014}".into(), |ms| format!("{:.1} ms", ms));
                         let alt_path = if *alt_direct { "direct" } else { "routed" };
                         let alt_line = format!("{} (alt)  {}  {}", alt_ip, alt_lat_str, alt_path);
-                        entry = entry.push(t!(alt_line).size(9).color(PALETTE.text_dim));
+                        entry = entry.push(t!(alt_line).size(8).color(PALETTE.text_dim));
                     }
 
                     card_col = card_col.push(
@@ -1322,17 +1416,14 @@ impl EtherTapEditor {
                 .into();
         }
 
-        // ── MIDI device picker modal ──────────────────────────────────────
+        // ── MIDI target-list modal (Checkpoint 4a: read-only skeleton) ────
         //
-        // Overlaid full-window card listing every available output, similar to
-        // the network scan popup.
-        if self.show_midi_picker {
-            // ── Status row ──────────────────────────────────────────────────
-            //
-            // Mirrors the mixer scan modal's status-string style: "Xs ago" +
-            // a state-dependent color. macOS uses CoreMIDI notifications
-            // (event-driven, no polling); other platforms poll on a fixed
-            // interval, so show a countdown to the next scan.
+        // Overlaid full-window card, same frame-scoped-backdrop treatment as
+        // the scan popup / old device picker it replaces. Two sections:
+        // ordered Targets (state icons a/b/c + passthrough-primary badge) and
+        // Available to add (recently-used / new). No add/remove/reorder
+        // handlers yet — Checkpoint 4b.
+        if self.show_midi_targets {
             let last_update = data.midi_last_update_ts.load(Ordering::Relaxed);
             let (midi_status_str, midi_status_color) =
                 if !data.midi_has_update.load(Ordering::Relaxed) {
@@ -1357,16 +1448,23 @@ impl EtherTapEditor {
                     }
                 };
 
-            let mut picker_col = Column::new()
+            let targets: Vec<crate::midi_watcher::MidiTargetDescriptor> =
+                serde_json::from_str(&data.params.midi_out_targets.lock()).unwrap_or_default();
+            let loopback_names = midi_loopback::registered_names();
+            let primary_name = passthrough_primary_name(&targets, &loopback_names);
+            let bridge_conn = data.midi_bridge_connected.load(Ordering::Acquire);
+            let bridge_connecting = data.midi_bridge_connecting.load(Ordering::Acquire);
+
+            let mut modal_col = Column::new()
                 .push(
                     Row::new()
-                        .push(t!("MIDI OUTPUT").size(11).color(PALETTE.text))
+                        .push(t!("MIDI TARGETS").size(10).color(PALETTE.text))
                         .push(hgap(10.0))
-                        .push(t!(midi_status_str).size(9).color(midi_status_color))
+                        .push(t!(midi_status_str).size(8).color(midi_status_color))
                         .push(Space::new().width(Length::Fill))
                         .push(
-                            Button::new(t!("\u{00d7}").size(16).color(PALETTE.text_dim))
-                                .on_press(Message::ToggleMidiPicker)
+                            Button::new(t!("\u{00d7}").size(14).color(PALETTE.text_dim))
+                                .on_press(Message::ToggleMidiTargets)
                                 .style(ghost_btn_style)
                                 .padding([0, 4]),
                         )
@@ -1375,22 +1473,92 @@ impl EtherTapEditor {
                 .push(vgap(6.0))
                 .spacing(4);
 
-            for port_name in self.midi_out_ports.iter() {
-                let btn_name = if port_name == MIDI_OUT_NONE {
-                    "None".to_string()
-                } else {
-                    port_name.clone()
-                };
-                picker_col = picker_col.push(
-                    Button::new(t!(btn_name).size(11).color(PALETTE.text))
-                        .on_press(Message::SelectMidiDevice(port_name.clone()))
-                        .style(ether_btn_style(BtnKind::Idle))
-                        .padding([5, 8])
-                        .width(Length::Fill),
+            // ── Targets section ─────────────────────────────────────────
+            modal_col = modal_col.push(t!("TARGETS").size(8).color(PALETTE.text_dim));
+            if targets.is_empty() {
+                modal_col = modal_col.push(
+                    t!("No targets yet — add one below")
+                        .size(9)
+                        .color(PALETTE.text_dim),
                 );
+            } else {
+                for (i, target) in targets.iter().enumerate() {
+                    // Only the display-primary entry (index 0) has live
+                    // per-target status today (`bridge_connected`/
+                    // `bridge_connecting`, derived from `targets[0]` by the
+                    // worker — see `update_display_status` in
+                    // `src/midi_clock.rs`). Rows beyond index 0 render as
+                    // state (c) "absent" — a documented simplification until
+                    // per-target status plumbing exists (see BRIEF's
+                    // judgment-call notes for this checkpoint).
+                    let state = classify_target_row_state(i == 0, bridge_conn, bridge_connecting);
+                    let (icon, icon_color) = match state {
+                        TargetRowState::Connected => (icon::LINK, PALETTE.ok),
+                        TargetRowState::Connecting => (icon::LINK, PALETTE.warn),
+                        TargetRowState::Absent => (icon::LINK_BROKEN, PALETTE.muted),
+                    };
+                    let is_primary = primary_name == Some(target.name.as_str());
+                    let mut row = Row::new()
+                        .push(t!(icon).size(10).font(SOLAR_BOLD).color(icon_color))
+                        .push(hgap(4.0))
+                        .push(t!(target.name.clone()).size(9).color(PALETTE.text));
+                    if is_primary {
+                        row = row
+                            .push(hgap(6.0))
+                            .push(t!("BRIDGE").size(7).color(PALETTE.accent));
+                    }
+                    modal_col = modal_col.push(row.align_y(Alignment::Center));
+                }
             }
 
-            let card = Container::new(picker_col)
+            // ── Available to add: recently used / new ─────────────────────
+            let live_names: Vec<String> = self
+                .midi_out_ports
+                .iter()
+                .filter(|n| n.as_str() != MIDI_OUT_NONE)
+                .cloned()
+                .collect();
+            let targeted_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+            // `history` is empty — no persisted device-history data source
+            // exists yet in this codebase (out of this spec's scope to add);
+            // every not-currently-targeted live device is classified "new"
+            // until one lands. See report's judgment-call notes.
+            let (recently_used, new_devices) =
+                classify_available_devices(&live_names, &targeted_names, &[]);
+
+            modal_col = modal_col.push(vgap(4.0));
+            modal_col = modal_col.push(t!("RECENTLY USED").size(8).color(PALETTE.text_dim));
+            if recently_used.is_empty() {
+                modal_col = modal_col.push(t!("\u{2014}").size(9).color(PALETTE.surface_border));
+            } else {
+                for name in &recently_used {
+                    modal_col = modal_col.push(
+                        Row::new()
+                            .push(t!("+").size(10).color(PALETTE.text_dim))
+                            .push(hgap(4.0))
+                            .push(t!(name.to_string()).size(9).color(PALETTE.text_dim))
+                            .align_y(Alignment::Center),
+                    );
+                }
+            }
+
+            modal_col = modal_col.push(vgap(4.0));
+            modal_col = modal_col.push(t!("NEW").size(8).color(PALETTE.text_dim));
+            if new_devices.is_empty() {
+                modal_col = modal_col.push(t!("\u{2014}").size(9).color(PALETTE.surface_border));
+            } else {
+                for name in &new_devices {
+                    modal_col = modal_col.push(
+                        Row::new()
+                            .push(t!("+").size(10).color(PALETTE.text_dim))
+                            .push(hgap(4.0))
+                            .push(t!(name.to_string()).size(9).color(PALETTE.text_dim))
+                            .align_y(Alignment::Center),
+                    );
+                }
+            }
+
+            let card = Container::new(modal_col)
                 .padding(12)
                 .style(modal_card_style)
                 .width(Length::Fixed(MIDI_MODAL_W));
@@ -1463,21 +1631,27 @@ impl EtherTapEditor {
         // Connection indicator uses a colored dot (●/○) matching TX/RX/CK style.
         let header = Container::new(
             Row::new()
-                .push(t!("ETHER").size(28).font(LOGO_FONT).color(PALETTE.accent))
+                .push(t!("ETHER").size(22).font(LOGO_FONT).color(PALETTE.accent))
                 .push(
                     t!("TAP")
-                        .size(28)
+                        .size(22)
                         .font(LOGO_FONT)
                         .color(PALETTE.banner_text),
+                )
+                // Version tag: confirms at a glance which build the host loaded.
+                .push(
+                    t!(concat!(" v", env!("CARGO_PKG_VERSION")))
+                        .size(10)
+                        .color(PALETTE.text_dim),
                 )
                 .push(Space::new().width(Length::Fill))
                 .push(
                     t!(if connected { "●" } else { "○" })
-                        .size(10)
+                        .size(9)
                         .color(conn_color),
                 )
                 .push(hgap(4.0))
-                .push(t!(device_label).size(11).color(if connected {
+                .push(t!(device_label).size(10).color(if connected {
                     PALETTE.text
                 } else {
                     PALETTE.muted
@@ -1485,15 +1659,15 @@ impl EtherTapEditor {
                 .push(Space::new().width(Length::Fill))
                 .push(t!(if tx_on { "●" } else { "○" }).size(8).color(tx_color))
                 .push(hgap(2.0))
-                .push(t!("TX").size(10).color(tx_color))
+                .push(t!("TX").size(9).color(tx_color))
                 .push(hgap(8.0))
                 .push(t!(if rx_on { "●" } else { "○" }).size(8).color(rx_color))
                 .push(hgap(2.0))
-                .push(t!("RX").size(10).color(rx_color))
+                .push(t!("RX").size(9).color(rx_color))
                 .push(hgap(8.0))
                 .push(t!(if ck_on { "●" } else { "○" }).size(8).color(ck_color))
                 .push(hgap(2.0))
-                .push(t!("CK").size(10).color(ck_color))
+                .push(t!("CK").size(9).color(ck_color))
                 .align_y(Alignment::Center),
         )
         .padding([4, 10]) // slim vertical, horizontal inset for centering
@@ -1506,7 +1680,7 @@ impl EtherTapEditor {
         let port_val = data.params.target_port.lock().to_string();
         let ip_input: Element<'_, Message> = TextInput::new("IP address", &ip_val)
             .on_input(Message::IpEdited)
-            .size(11)
+            .size(10)
             .font(MONO_FONT)
             .padding(4)
             .width(Length::FillPortion(3))
@@ -1514,7 +1688,7 @@ impl EtherTapEditor {
             .into();
         let port_input: Element<'_, Message> = TextInput::new("Port", &port_val)
             .on_input(Message::PortEdited)
-            .size(11)
+            .size(10)
             .font(MONO_FONT)
             .padding(4)
             .width(Length::FillPortion(2))
@@ -1535,9 +1709,9 @@ impl EtherTapEditor {
                 (false, _) => PALETTE.text_dim,
             };
             let inner = Row::new()
-                .push(t!(icon::SCAN).size(11).font(SOLAR_BOLD).color(icon_color))
+                .push(t!(icon::SCAN).size(10).font(SOLAR_BOLD).color(icon_color))
                 .push(hgap(4.0))
-                .push(t!("Scan").size(10).color(icon_color))
+                .push(t!("Scan").size(9).color(icon_color))
                 .align_y(Alignment::Center);
             let btn = Button::new(inner)
                 .style(ether_btn_style(if connected {
@@ -1556,12 +1730,12 @@ impl EtherTapEditor {
         // Content-sized so it adapts to text length; BtnKind variants handle
         // the text color automatically via the stylesheet.
         let conn_btn = if connected {
-            Button::new(t!("Disconnect").size(10))
+            Button::new(t!("Disconnect").size(9))
                 .on_press(Message::Disconnect)
                 .style(ether_btn_style(BtnKind::Enabled))
                 .padding([4, 6])
         } else {
-            Button::new(t!("Connect").size(10))
+            Button::new(t!("Connect").size(9))
                 .on_press(Message::Connect)
                 .style(ether_btn_style(BtnKind::Error))
                 .padding([4, 6])
@@ -1573,7 +1747,7 @@ impl EtherTapEditor {
         let auto_reconnect_on = data.params.auto_reconnect.value();
         let auto_reconnect_btn = Button::new(
             Row::new()
-                .push(t!(if auto_reconnect_on { "●" } else { "○" }).size(9).color(
+                .push(t!(if auto_reconnect_on { "●" } else { "○" }).size(8).color(
                     if auto_reconnect_on {
                         PALETTE.ok
                     } else {
@@ -1581,7 +1755,7 @@ impl EtherTapEditor {
                     },
                 ))
                 .push(hgap(4.0))
-                .push(t!("Auto").size(10))
+                .push(t!("Auto").size(9))
                 .align_y(Alignment::Center),
         )
         .on_press(Message::ToggleAutoReconnect)
@@ -1594,7 +1768,7 @@ impl EtherTapEditor {
 
         let net_row = Row::new()
             .push(ip_input)
-            .push(t!("  :  ").size(11).color(PALETTE.text_dim))
+            .push(t!("  :  ").size(10).color(PALETTE.text_dim))
             .push(port_input)
             .push(hgap(8.0))
             .push(scan_btn)
@@ -1633,7 +1807,7 @@ impl EtherTapEditor {
                     _ => PALETTE.muted,
                 };
                 let btn = Button::new(Container::new(
-                    t!(slot.to_string()).size(11).color(text_color),
+                    t!(slot.to_string()).size(10).color(text_color),
                 ))
                 .style(ether_btn_style(kind))
                 .padding([4, 8]);
@@ -1680,7 +1854,7 @@ impl EtherTapEditor {
                 };
 
                 let slot_elem: Element<'_, Message> = if !long_name.is_empty() {
-                    tooltip(slot_col, t!(long_name).size(11), tooltip::Position::Bottom)
+                    tooltip(slot_col, t!(long_name).size(10), tooltip::Position::Bottom)
                         .gap(2)
                         .padding(4.0)
                         .style(tooltip_card_style)
@@ -1690,8 +1864,7 @@ impl EtherTapEditor {
                 };
 
                 let slot_elem: Element<'_, Message> = Container::new(slot_elem)
-                    .width(Length::FillPortion(1))
-                    .center_x(Length::Shrink)
+                    .center_x(Length::FillPortion(1))
                     .into();
 
                 row.push(slot_elem)
@@ -1710,12 +1883,12 @@ impl EtherTapEditor {
                     Row::new()
                         .push(
                             t!(icon::SCAN)
-                                .size(11)
+                                .size(10)
                                 .font(SOLAR_BOLD)
                                 .color(PALETTE.text_dim),
                         )
                         .push(hgap(4.0))
-                        .push(t!("Scan").size(10).color(PALETTE.text_dim))
+                        .push(t!("Scan").size(9).color(PALETTE.text_dim))
                         .align_y(Alignment::Center),
                 )
                 .on_press(Message::QuerySlots)
@@ -1766,7 +1939,7 @@ impl EtherTapEditor {
         let mut fx_type_row = Row::new().width(Length::Fill).align_y(Alignment::Center);
         for &(name, bit, tip) in TYPE_BITS.iter() {
             let on = filter_on[bit as usize];
-            let btn = Button::new(t!(name).size(9).color(if on {
+            let btn = Button::new(t!(name).size(8).color(if on {
                 PALETTE.selected_text
             } else {
                 PALETTE.muted
@@ -1779,19 +1952,18 @@ impl EtherTapEditor {
             }))
             .padding([4, 6]);
             let elem: Element<'_, Message> = Container::new(
-                tooltip(btn, t!(tip).size(11), tooltip::Position::Bottom)
+                tooltip(btn, t!(tip).size(10), tooltip::Position::Bottom)
                     .gap(2)
                     .padding(4.0)
                     .style(tooltip_card_style),
             )
-            .width(Length::FillPortion(1))
-            .center_x(Length::Shrink)
+            .center_x(Length::FillPortion(1))
             .into();
             fx_type_row = fx_type_row.push(elem);
         }
         let fx_line2 = Row::new()
             .push(
-                Button::new(t!("All").size(11).color(if all_mode {
+                Button::new(t!("All").size(10).color(if all_mode {
                     PALETTE.ok
                 } else {
                     PALETTE.muted
@@ -1843,39 +2015,39 @@ impl EtherTapEditor {
 
         let sync_badge: Element<'_, Message> = if !has_hw {
             Row::new()
-                .push(t!("○").size(10).color(PALETTE.text_dim))
+                .push(t!("○").size(9).color(PALETTE.text_dim))
                 .push(hgap(4.0))
-                .push(t!("NONE").size(11).color(PALETTE.text_dim))
+                .push(t!("NONE").size(10).color(PALETTE.text_dim))
                 .align_y(Alignment::Center)
                 .into()
         } else if in_sync {
             Row::new()
-                .push(t!("●").size(10).color(PALETTE.ok))
+                .push(t!("●").size(9).color(PALETTE.ok))
                 .push(hgap(4.0))
-                .push(t!("MATCH").size(11).color(PALETTE.ok))
+                .push(t!("MATCH").size(10).color(PALETTE.ok))
                 .align_y(Alignment::Center)
                 .into()
         } else {
             Row::new()
-                .push(t!("●").size(10).color(PALETTE.err))
+                .push(t!("●").size(9).color(PALETTE.err))
                 .push(hgap(4.0))
-                .push(t!("DRIFT").size(11).color(PALETTE.err))
+                .push(t!("DRIFT").size(10).color(PALETTE.err))
                 .align_y(Alignment::Center)
                 .into()
         };
 
         let telem_row = Row::new()
-            .push(t!("Host ").size(11).color(PALETTE.text_dim))
-            .push(t!(host_bpm_str).size(11).color(PALETTE.text))
+            .push(t!("Host ").size(10).color(PALETTE.text_dim))
+            .push(t!(host_bpm_str).size(10).color(PALETTE.text))
             .push(hgap(2.0))
             .push(
                 t!(icon::ARROW_RIGHT)
-                    .size(13)
+                    .size(11)
                     .font(SOLAR_BOLD)
                     .color(PALETTE.text_dim),
             )
             .push(hgap(2.0))
-            .push(t!(host_float_str).size(11).color(PALETTE.text))
+            .push(t!(host_float_str).size(10).color(PALETTE.text))
             // Guaranteed minimum separation between the halves: a plain
             // `Length::Fill` spacer collapses to 0px once the two halves'
             // content over-budgets the frame, leaving "Mixer" glued to the
@@ -1884,17 +2056,17 @@ impl EtherTapEditor {
             // leftover space when the halves fit comfortably.
             .push(hgap(4.0))
             .push(Space::new().width(Length::Fill))
-            .push(t!("Mixer ").size(11).color(PALETTE.text_dim))
-            .push(t!(hw_bpm_str).size(11).color(PALETTE.text))
+            .push(t!("Mixer ").size(10).color(PALETTE.text_dim))
+            .push(t!(hw_bpm_str).size(10).color(PALETTE.text))
             .push(hgap(2.0))
             .push(
                 t!(icon::ARROW_LEFT)
-                    .size(13)
+                    .size(11)
                     .font(SOLAR_BOLD)
                     .color(PALETTE.text_dim),
             )
             .push(hgap(2.0))
-            .push(t!(hw_float_str).size(11).color(PALETTE.text))
+            .push(t!(hw_float_str).size(10).color(PALETTE.text))
             .push(hgap(4.0))
             .push(sync_badge)
             .align_y(Alignment::Center);
@@ -1949,7 +2121,7 @@ impl EtherTapEditor {
         let auto_connect_on = data.params.midi_auto_connect.value();
         let midi_auto_connect_btn: Element<'_, Message> = Button::new(
             Row::new()
-                .push(t!(if auto_connect_on { "●" } else { "○" }).size(9).color(
+                .push(t!(if auto_connect_on { "●" } else { "○" }).size(8).color(
                     if auto_connect_on {
                         PALETTE.ok
                     } else {
@@ -1957,7 +2129,7 @@ impl EtherTapEditor {
                     },
                 ))
                 .push(hgap(4.0))
-                .push(t!("Auto").size(10))
+                .push(t!("Auto").size(9))
                 .align_y(Alignment::Center),
         )
         .on_press(Message::ToggleMidiAutoConnect)
@@ -1981,9 +2153,9 @@ impl EtherTapEditor {
         };
         let midi_clk_btn: Element<'_, Message> = Button::new(
             Row::new()
-                .push(t!(icon::CLOCK).size(10).font(SOLAR_BOLD))
+                .push(t!(icon::CLOCK).size(9).font(SOLAR_BOLD))
                 .push(hgap(3.0))
-                .push(t!(clk_text).size(9))
+                .push(t!(clk_text).size(8))
                 .align_y(Alignment::Center),
         )
         .on_press(Message::ToggleMidiClock)
@@ -2029,15 +2201,15 @@ impl EtherTapEditor {
                     Row::new()
                         .push(
                             t!(midi_icon)
-                                .size(11)
+                                .size(10)
                                 .font(SOLAR_BOLD)
                                 .color(midi_icon_color),
                         )
                         .push(hgap(4.0))
-                        .push(t!(selected_display).size(10).color(midi_icon_color))
+                        .push(t!(selected_display).size(9).color(midi_icon_color))
                         .align_y(Alignment::Center),
                 )
-                .on_press(Message::ToggleMidiPicker)
+                .on_press(Message::ToggleMidiTargets)
                 .style(ether_btn_style(midi_picker_kind))
                 .padding([4, 8])
                 .width(Length::Fill),
@@ -2045,11 +2217,11 @@ impl EtherTapEditor {
             .push(hgap(8.0))
             .push(midi_auto_connect_btn)
             .push(hgap(8.0))
-            .push(t!("PPQ").size(9).color(PALETTE.text_dim))
+            .push(t!("PPQ").size(8).color(PALETTE.text_dim))
             .push(hgap(4.0))
             .push(
                 PickList::new(PPQ_OPTIONS, Some(clock_ppq), Message::SetClockPpq)
-                    .text_size(10)
+                    .text_size(9)
                     .font(MONO_FONT)
                     .padding([4, 6])
                     .width(Length::Fixed(48.0))
@@ -2129,31 +2301,31 @@ impl EtherTapEditor {
             Row::new()
                 .push(midi_clk_btn)
                 .push(Space::new().width(Length::Fill))
-                .push(t!("avg ").size(9).color(PALETTE.text_dim))
-                .push(t!(avg_str).size(9).color(PALETTE.text_dim))
-                .push(t!("ms p50\u{b1}").size(9).color(PALETTE.text_dim))
-                .push(t!(p50_str).size(9).color(if has_data {
+                .push(t!("avg ").size(8).color(PALETTE.text_dim))
+                .push(t!(avg_str).size(8).color(PALETTE.text_dim))
+                .push(t!("ms p50\u{b1}").size(8).color(PALETTE.text_dim))
+                .push(t!(p50_str).size(8).color(if has_data {
                     PALETTE.ok
                 } else {
                     PALETTE.text_dim
                 }))
-                .push(t!(" p95\u{b1}").size(9).color(PALETTE.text_dim))
-                .push(t!(p95_str).size(9).color(if has_data {
+                .push(t!(" p95\u{b1}").size(8).color(PALETTE.text_dim))
+                .push(t!(p95_str).size(8).color(if has_data {
                     PALETTE.ok
                 } else {
                     PALETTE.text_dim
                 }))
-                .push(t!(" p99\u{b1}").size(9).color(PALETTE.text_dim))
-                .push(t!(p99_str).size(9).color(p99_color))
-                .push(t!(" max\u{b1}").size(9).color(PALETTE.text_dim))
-                .push(t!(max_str).size(9).color(max_color))
+                .push(t!(" p99\u{b1}").size(8).color(PALETTE.text_dim))
+                .push(t!(p99_str).size(8).color(p99_color))
+                .push(t!(" max\u{b1}").size(8).color(PALETTE.text_dim))
+                .push(t!(max_str).size(8).color(max_color))
                 .align_y(Alignment::Center)
                 .into()
         };
 
         // ── Rate Sync row ─────────────────────────────────────────────────
         let rate_row = Row::new()
-            .push(t!("RATE").size(9).color(PALETTE.text_dim))
+            .push(t!("RATE").size(8).color(PALETTE.text_dim))
             .push(hgap(2.0))
             .push(sync_btn(
                 "Man",
@@ -2175,7 +2347,7 @@ impl EtherTapEditor {
             .push(hgap(2.0))
             .push(force_icon_btn(Message::ForceRateSync))
             .push(Space::new().width(Length::Fill))
-            .push(t!("PHASE").size(9).color(PALETTE.text_dim))
+            .push(t!("PHASE").size(8).color(PALETTE.text_dim))
             .push(hgap(2.0))
             .push(sync_btn(
                 "Man",
@@ -2294,8 +2466,7 @@ fn section<'a>(
                     .padding(SECTION_PAD)
                     .width(Length::Fill),
             )
-            .height(Length::Fill)
-            .center_y(Length::Shrink)
+            .center_y(Length::Fill)
             .style(mod_section_style),
         )
         .height(height)
@@ -2583,7 +2754,7 @@ fn toggle_fx_filter_param(setter: &ParamSetter, params: &EtherTapParams, bit: u8
 
 /// Compact radio-style sync mode button (Man / BPM / Cont).
 fn sync_btn<'a>(label: &'static str, selected: bool, msg: Message) -> Button<'a, Message> {
-    Button::new(Container::new(t!(label).size(9).color(if selected {
+    Button::new(Container::new(t!(label).size(8).color(if selected {
         PALETTE.selected_text
     } else {
         PALETTE.muted
@@ -2601,7 +2772,7 @@ fn sync_btn<'a>(label: &'static str, selected: bool, msg: Message) -> Button<'a,
 fn force_icon_btn<'a>(msg: Message) -> Button<'a, Message> {
     Button::new(
         t!(icon::BOLT)
-            .size(10)
+            .size(9)
             .font(SOLAR_BOLD)
             .color(PALETTE.accent),
     )
@@ -2797,6 +2968,109 @@ mod tests {
     fn current_out_device_display_none_when_neither_set() {
         let autopick = Mutex::new(None);
         assert_eq!(current_out_device_display(&autopick, "[]"), None);
+    }
+
+    // ── classify_target_row_state (Checkpoint 4a) ──────────────────────────
+
+    #[test]
+    fn classify_target_row_state_primary_connected() {
+        assert_eq!(
+            classify_target_row_state(true, true, false),
+            TargetRowState::Connected
+        );
+    }
+
+    #[test]
+    fn classify_target_row_state_primary_connecting() {
+        assert_eq!(
+            classify_target_row_state(true, false, true),
+            TargetRowState::Connecting
+        );
+    }
+
+    #[test]
+    fn classify_target_row_state_primary_absent() {
+        assert_eq!(
+            classify_target_row_state(true, false, false),
+            TargetRowState::Absent
+        );
+    }
+
+    #[test]
+    fn classify_target_row_state_non_primary_is_always_absent() {
+        // Documented simplification: no per-target status plumbing exists
+        // yet for rows beyond the display-primary (index 0) — even a "live"
+        // connected/connecting reading must not leak onto a non-primary row.
+        assert_eq!(
+            classify_target_row_state(false, true, true),
+            TargetRowState::Absent
+        );
+    }
+
+    // ── passthrough_primary_name (Checkpoint 4a) ───────────────────────────
+
+    fn desc(name: &str) -> crate::midi_watcher::MidiTargetDescriptor {
+        crate::midi_watcher::MidiTargetDescriptor {
+            name: name.to_string(),
+            stable_id: None,
+        }
+    }
+
+    #[test]
+    fn passthrough_primary_name_first_hardware_entry() {
+        let targets = vec![desc("Hardware A"), desc("Hardware B")];
+        assert_eq!(passthrough_primary_name(&targets, &[]), Some("Hardware A"));
+    }
+
+    #[test]
+    fn passthrough_primary_name_skips_leading_loopback_entries() {
+        let targets = vec![desc("Loopback A"), desc("Hardware B")];
+        let loopback_names = vec!["Loopback A".to_string()];
+        assert_eq!(
+            passthrough_primary_name(&targets, &loopback_names),
+            Some("Hardware B")
+        );
+    }
+
+    #[test]
+    fn passthrough_primary_name_none_when_all_loopback() {
+        let targets = vec![desc("Loopback A"), desc("Loopback B")];
+        let loopback_names = vec!["Loopback A".to_string(), "Loopback B".to_string()];
+        assert_eq!(passthrough_primary_name(&targets, &loopback_names), None);
+    }
+
+    #[test]
+    fn passthrough_primary_name_none_when_empty() {
+        assert_eq!(passthrough_primary_name(&[], &[]), None);
+    }
+
+    // ── classify_available_devices (Checkpoint 4a) ─────────────────────────
+
+    #[test]
+    fn classify_available_devices_excludes_already_targeted() {
+        let live = vec!["A".to_string(), "B".to_string()];
+        let targeted = vec!["A".to_string()];
+        let (recently_used, new_devices) = classify_available_devices(&live, &targeted, &[]);
+        assert!(recently_used.is_empty());
+        assert_eq!(new_devices, vec!["B"]);
+    }
+
+    #[test]
+    fn classify_available_devices_splits_history_vs_new() {
+        let live = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let targeted = vec![];
+        let history = vec!["B".to_string()];
+        let (recently_used, new_devices) = classify_available_devices(&live, &targeted, &history);
+        assert_eq!(recently_used, vec!["B"]);
+        assert_eq!(new_devices, vec!["A", "C"]);
+    }
+
+    #[test]
+    fn classify_available_devices_empty_history_puts_everything_in_new() {
+        let live = vec!["A".to_string(), "B".to_string()];
+        let (recently_used, new_devices) = classify_available_devices(&live, &[], &[]);
+        assert!(recently_used.is_empty());
+        assert_eq!(new_devices, vec!["A", "B"]);
     }
 
     // format_jitter_us must never render past its documented 7-char budget,
