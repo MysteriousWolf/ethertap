@@ -389,7 +389,7 @@ pub mod harness_util {
         let sink = LoopbackClockSink::start_named(&name).expect("loopback sink register");
         let params = harness.plugin().ethertap_params();
         let handles = harness.plugin().test_handles();
-        *params.midi_out_device.lock() = Some(name.clone());
+        *params.midi_out_targets.lock() = format!(r#"[{{"name":"{}","stable_id":null}}]"#, name);
         handles
             .device_change_tx
             .send(Some(name))

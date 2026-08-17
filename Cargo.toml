@@ -29,10 +29,11 @@ parking_lot = "0.12"
 if-addrs = "0.15"
 midir = "0.11"
 midi-loopback = { path = "midi-loopback" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
-serde_json = "1"
 vst-runtime = { path = "vst-runtime" }
 mock-suite = { path = "mock-suite" }
 

@@ -71,6 +71,14 @@ pub struct EtherTap {
     /// Sends `Option<String>` to the MIDI worker when the output device changes.
     device_change_tx: crossbeam_channel::Sender<Option<String>>,
 
+    /// GUI-visible device selection — write-through target the MIDI clock
+    /// worker's auto-connect pick writes into (mirrors `last_device`'s
+    /// worker→GUI pattern). Read by the editor as an override on top of the
+    /// persisted `midi_out_targets` field so the single-device picker
+    /// (Checkpoint 4a hasn't landed yet) reflects an auto-pick the same way
+    /// it used to reflect the old `midi_out_device` persisted field.
+    midi_out_device_autopick: Arc<Mutex<Option<String>>>,
+
     // ── Shared atomics (audio writes, editor reads) ───────────────────────
     conn_status: Arc<AtomicBool>,
     /// Millisecond timestamp of the last TX packet (drives the TX LED).
@@ -95,6 +103,11 @@ pub struct EtherTap {
     midi_last_update_ts: Arc<AtomicU64>,
     /// True once the initial MIDI device-list broadcast has landed (from midi_watcher).
     midi_has_update: Arc<AtomicBool>,
+    /// Most recently broadcast device list (from midi_watcher), read
+    /// synchronously so a freshly (re)opened editor can seed its picker
+    /// immediately instead of waiting for a channel broadcast that only
+    /// fires again on an actual topology change.
+    midi_last_devices: Arc<Mutex<Vec<String>>>,
     /// Bitmask: bit n set ↔ slot (n+1) is BPM-compatible. Written by network worker.
     compatible_slots: Arc<AtomicU8>,
     /// Bitmask: bit n set ↔ slot (n+1) is occupied. Written by network worker.
@@ -152,6 +165,9 @@ pub struct EtherTap {
     // ── MIDI clock LED pulse counter ──────────────────────────────────────
     /// Counts outgoing 0xF8 pulses; resets at 24 so the LED blinks once/beat.
     midi_clock_pulse_count: u8,
+    /// Beat index within the current bar, used only by the standalone tick
+    /// accumulator, which has no host bar number to derive downbeats from.
+    midi_clock_beat_in_bar: u32,
     /// Last BPM at which a stable clock was running; used to detect changes
     /// large enough to warrant a resync gap (> 0.5 BPM).
     last_clock_bpm: f64,
@@ -181,6 +197,10 @@ pub struct EtherTap {
     prev_force_sync_rate: bool,
     prev_force_sync_phase: bool,
     prev_audit_slots: bool,
+    /// Phase-sync mode from the previous buffer.  Switching modes is treated as
+    /// an explicit request to realign, so the change edge arms a bar-quantised
+    /// hard reset and a MIDI-clock phase realignment.
+    prev_phase_sync_mode: SyncMode,
 
     // ── Host param shadow (avoids redundant set_parameter calls) ─────────
     /// Last value written to `params.is_connected` from the audio thread.
@@ -274,6 +294,7 @@ impl Default for EtherTap {
         let midi_device_rx = Arc::new(midi_watch.editor_rx);
         let midi_last_update_ts = midi_watch.last_update_ts.clone();
         let midi_has_update = midi_watch.has_update.clone();
+        let midi_last_devices = midi_watch.last_devices.clone();
 
         let worker = NetworkWorker::new(
             cmd_rx,
@@ -300,10 +321,28 @@ impl Default for EtherTap {
             .spawn(move || worker.run())
             .expect("failed to spawn network worker thread");
 
-        let initial_device = params.midi_out_device.lock().clone();
+        // Seed the worker's single-device constructor from the new
+        // multi-target persisted field's first entry — Checkpoint 2 only
+        // persists the ordered target list; wiring the worker to actually
+        // fan out to every entry (and retiring this single-`Option<String>`
+        // constructor shape) is Checkpoint 3's job. Malformed/corrupted JSON
+        // falls back to an empty target list (fail open, not panic) per the
+        // spec's Risk mitigation.
+        let initial_targets = parse_midi_out_targets(&params.midi_out_targets.lock());
+        let initial_device = initial_targets.first().map(|t| t.name.clone());
         let initial_ppq = params
             .midi_clock_ppq_atom
             .load(std::sync::atomic::Ordering::Relaxed);
+        // `MidiClockWorker::new`'s last param is a single-device write-through
+        // Arc the worker's auto-pick writes back into (so the GUI can reflect
+        // it) — historically `params.midi_out_device`. That persisted field is
+        // superseded by `midi_out_targets` (list, not a single value); this Arc
+        // is kept on `Plugin`/threaded into `EditorData` (not backed by a
+        // persisted param) so the editor can still read the worker's live
+        // auto-pick as a fallback/override on top of the persisted field —
+        // rewiring this write-through onto the multi-target list is
+        // Checkpoint 3/4's job.
+        let midi_out_device_autopick: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let midi_worker = midi_clock::MidiClockWorker::new(
             params.midi_clock_enabled_atom.clone(),
             params.midi_auto_connect_atom.clone(),
@@ -315,7 +354,7 @@ impl Default for EtherTap {
             midi_bridge_connecting.clone(),
             midi_clock_stats.clone(),
             initial_ppq,
-            params.midi_out_device.clone(),
+            midi_out_device_autopick.clone(),
         );
         std::thread::Builder::new()
             .name("ethertap-midi-clk".into())
@@ -328,6 +367,7 @@ impl Default for EtherTap {
             status_rx,
             midi_clock_tx,
             device_change_tx,
+            midi_out_device_autopick,
             conn_status,
             tx_activity_ts,
             rx_activity_ts,
@@ -340,6 +380,7 @@ impl Default for EtherTap {
             midi_device_rx,
             midi_last_update_ts,
             midi_has_update,
+            midi_last_devices,
             midi_watcher_shutdown,
             compatible_slots,
             occupied_slots,
@@ -370,6 +411,7 @@ impl Default for EtherTap {
             last_bar_number: -1,
             last_time_sig: (4, 4),
             midi_clock_pulse_count: 0,
+            midi_clock_beat_in_bar: 0,
             last_clock_bpm: 0.0,
             last_bpm_changed_at: None,
             prev_playing: false,
@@ -377,6 +419,7 @@ impl Default for EtherTap {
             prev_disconnect_param: false,
             prev_force_sync_rate: false,
             prev_force_sync_phase: false,
+            prev_phase_sync_mode: SyncMode::Manual,
             prev_audit_slots: false,
             on_change_retry_pending: false,
             on_change_retry_bpm: 0.0,
@@ -598,9 +641,10 @@ impl Plugin for EtherTap {
         let ts_den = transport.time_sig_denominator.unwrap_or(4);
         // Quarter-note length of one bar; e.g. 4/4 → 4.0 qn, 3/4 → 3.0 qn, 7/8 → 3.5 qn.
         let bar_len_qn = ts_num as f64 * 4.0 / ts_den as f64;
-        // Start of the next bar in quarter notes (used for PS2 HR quantisation).
-        let next_bar_beat =
-            transport.bar_start_pos_beats().unwrap_or(pos_beats.floor()) + bar_len_qn;
+        // Start of the current / next bar in quarter notes (PS2 HR quantisation
+        // and MIDI-clock bar-boundary phase alignment).
+        let bar_start_qn = transport.bar_start_pos_beats().unwrap_or(pos_beats.floor());
+        let next_bar_beat = bar_start_qn + bar_len_qn;
         // Active loop range, if the host has one enabled (used for PS4).
         let loop_range = transport.loop_range_beats();
         // Capture prev_playing now — before any updates — so step 7 can detect
@@ -873,6 +917,8 @@ impl Plugin for EtherTap {
             // Prime the counter so the first tick after resumption fires the LED
             // immediately, regardless of the PPQ setting.
             self.midi_clock_pulse_count = midi_ppq.saturating_sub(1);
+            // The next beat after resumption is a downbeat.
+            self.midi_clock_beat_in_bar = 0;
         }
 
         // ── 7. MIDI clock output via CoreMIDI virtual source ─────────────────
@@ -948,9 +994,11 @@ impl Plugin for EtherTap {
                         let mut tick_drops = 0u32;
                         for k in clock_start..clock_end {
                             let on_beat = k % ppq as i64 == 0;
+                            let on_bar =
+                                on_beat && tick_is_bar_downbeat(k, ppq, bar_start_qn, bar_len_qn);
                             if self
                                 .midi_clock_tx
-                                .try_send(midi_clock::ClockMsg::Tick { on_beat })
+                                .try_send(midi_clock::ClockMsg::Tick { on_beat, on_bar })
                                 .is_err()
                             {
                                 tick_drops += 1;
@@ -999,11 +1047,15 @@ impl Plugin for EtherTap {
                         }
                         self.last_clock_bpm = bpm;
                         self.standalone_tick_samples += buf_len as f64;
+                        // Without a host transport there is no bar number, so the
+                        // downbeat is tracked by counting beats since the last reset.
+                        let bar_beats = (bar_len_qn.round() as u32).max(1);
                         while self.standalone_tick_samples >= tick_interval_f {
                             let on_beat = self.midi_clock_pulse_count == 0;
+                            let on_bar = on_beat && self.midi_clock_beat_in_bar == 0;
                             if self
                                 .midi_clock_tx
-                                .try_send(midi_clock::ClockMsg::Tick { on_beat })
+                                .try_send(midi_clock::ClockMsg::Tick { on_beat, on_bar })
                                 .is_err()
                             {
                                 self.midi_clock_drop_count.fetch_add(1, Ordering::Relaxed);
@@ -1012,6 +1064,8 @@ impl Plugin for EtherTap {
                             self.midi_clock_pulse_count += 1;
                             if self.midi_clock_pulse_count >= midi_ppq {
                                 self.midi_clock_pulse_count = 0;
+                                self.midi_clock_beat_in_bar =
+                                    (self.midi_clock_beat_in_bar + 1) % bar_beats;
                                 self.midi_clock_activity_ts.store(now, Ordering::Relaxed);
                             }
                         }
@@ -1068,15 +1122,43 @@ impl Plugin for EtherTap {
         }
         self.prev_force_sync_rate = force_rate_param;
 
-        // Phase (hard reset) sync.
+        // Phase (hard reset) sync.  Two things arm a realignment: the user
+        // pressing Force Phase, and the user switching the phase-sync mode.
         let force_phase_param = self.params.force_sync_phase.value();
+        let force_phase_edge = force_phase_param && !self.prev_force_sync_phase;
         if force_phase_param {
-            if !self.prev_force_sync_phase {
-                self.dispatch(bpm, true);
-            }
             context.set_parameter(&self.params.force_sync_phase, false);
         }
         self.prev_force_sync_phase = force_phase_param;
+
+        let phase_mode_now = self.params.phase_sync_mode.value();
+        let phase_mode_changed = phase_mode_now != self.prev_phase_sync_mode;
+        self.prev_phase_sync_mode = phase_mode_now;
+
+        if force_phase_edge || phase_mode_changed {
+            if playing {
+                // Quantise the hard reset to the next bar downbeat so the delay
+                // taps land on the DAW's click rather than wherever the user
+                // happened to press.  Overrides any earlier pending target: the
+                // explicit user action is the more recent intent.
+                self.hr_pending = true;
+                self.hr_target_beat = next_bar_beat;
+            } else {
+                // No beat grid to wait for while stopped — fire immediately.
+                self.dispatch(bpm, true);
+            }
+
+            // MIDI clock: silence for a beat or two, then resume on the next
+            // bar downbeat so receivers re-lock in phase with the DAW.
+            if self.params.midi_clock_enabled_atom.load(Ordering::Relaxed)
+                && self
+                    .midi_clock_tx
+                    .try_send(midi_clock::ClockMsg::PhaseAlign { bpm })
+                    .is_err()
+            {
+                self.midi_clock_drop_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
 
         self.last_bpm = bpm;
         self.prev_playing = playing;
@@ -1096,6 +1178,33 @@ impl Drop for EtherTap {
 }
 
 // ─── Private helpers ─────────────────────────────────────────────────────────
+
+/// True when MIDI clock tick `k` falls on a bar downbeat.
+///
+/// `k` counts ticks from the song start at `ppq` ticks per quarter note, so
+/// `k / ppq` is the tick's position in quarter notes.  `bar_start_qn` is the
+/// start of the bar containing the *buffer* — a buffer can straddle a bar line,
+/// so the distance is taken modulo one bar rather than compared directly.  The
+/// tolerance is half a tick, which keeps float accumulation in `bar_start_qn`
+/// from moving the downbeat onto the neighbouring tick.
+fn tick_is_bar_downbeat(k: i64, ppq: f64, bar_start_qn: f64, bar_len_qn: f64) -> bool {
+    if ppq <= 0.0 || bar_len_qn <= 0.0 || !ppq.is_finite() || !bar_len_qn.is_finite() {
+        return false;
+    }
+    let phase = (k as f64 / ppq - bar_start_qn).rem_euclid(bar_len_qn);
+    let tol = 0.5 / ppq;
+    phase < tol || bar_len_qn - phase < tol
+}
+
+/// Decode the persisted `midi-out-targets` JSON field into its ordered
+/// target-descriptor list. Malformed/corrupted JSON (e.g. a downgrade to an
+/// older EtherTap build, or a hand-edited preset) fails open to an empty
+/// list rather than panicking — the single source of truth for that
+/// fallback, used at both plugin construction and every subsequent
+/// post-restore write-through so tests exercise the real production path.
+fn parse_midi_out_targets(json: &str) -> Vec<midi_watcher::MidiTargetDescriptor> {
+    serde_json::from_str(json).unwrap_or_default()
+}
 
 /// Map an X32 effect type ID to its bit position in the `fx_type_filter` bitmask.
 /// Returns `None` for types that are not filterable (non-delay effects).
@@ -1141,6 +1250,9 @@ impl EtherTap {
         self.prev_force_sync_rate = self.params.force_sync_rate.value();
         self.prev_force_sync_phase = self.params.force_sync_phase.value();
         self.prev_audit_slots = self.params.audit_slots.value();
+        // Seed from the restored value too — a session saved in Continuous must
+        // not read as a mode switch and realign on the first buffer.
+        self.prev_phase_sync_mode = self.params.phase_sync_mode.value();
 
         // Read-only status params are host-visible, so the host restores them
         // too. Believing a restored "connected" would leave the UI and any
@@ -1184,6 +1296,17 @@ impl EtherTap {
         self.compatible_slots.store(compatible, Ordering::Release);
         self.occupied_slots.store(occupied, Ordering::Release);
         self.last_compatible_slot_count = compatible.count_ones() as u8;
+
+        // Re-derive the MIDI clock worker's target from the just-restored
+        // `midi_out_targets` field and push it through the same channel the
+        // editor's device picker uses. Without this, the worker's
+        // `initial_device` (seeded once in `Default::default()`, before the
+        // host restores any persisted state) is the only write site — a real
+        // session reload would silently lose the MIDI output selection: the
+        // worker never learns the restored device and never reconnects.
+        let restored_targets = parse_midi_out_targets(&self.params.midi_out_targets.lock());
+        let restored_device = restored_targets.first().map(|t| t.name.clone());
+        let _ = self.device_change_tx.try_send(restored_device);
     }
 
     /// Dispatch a sync command.  `hard_reset = true` → `HardReset`, else `SyncNow`.
@@ -1659,17 +1782,23 @@ mod tests {
         let json = serde_json::to_string(&*params.target_port.lock()).unwrap();
         assert_eq!(serde_json::from_str::<u16>(&json).unwrap(), 10024);
 
-        let device = Some("Midi Through Port-0".to_owned());
-        *params.midi_out_device.lock() = device;
-        let json = serde_json::to_string(&*params.midi_out_device.lock()).unwrap();
+        let targets = vec![midi_watcher::MidiTargetDescriptor {
+            name: "Midi Through Port-0".to_owned(),
+            stable_id: Some(42),
+        }];
+        *params.midi_out_targets.lock() = serde_json::to_string(&targets).unwrap();
+        let json = params.midi_out_targets.lock().clone();
         assert_eq!(
-            serde_json::from_str::<Option<String>>(&json).unwrap(),
-            Some("Midi Through Port-0".to_owned())
+            serde_json::from_str::<Vec<midi_watcher::MidiTargetDescriptor>>(&json).unwrap(),
+            targets
         );
 
-        *params.midi_out_device.lock() = None;
-        let json = serde_json::to_string(&*params.midi_out_device.lock()).unwrap();
-        assert_eq!(serde_json::from_str::<Option<String>>(&json).unwrap(), None);
+        *params.midi_out_targets.lock() = "[]".to_string();
+        let json = params.midi_out_targets.lock().clone();
+        assert_eq!(
+            serde_json::from_str::<Vec<midi_watcher::MidiTargetDescriptor>>(&json).unwrap(),
+            Vec::<midi_watcher::MidiTargetDescriptor>::new()
+        );
 
         // last_device identity (name, model) — adopted on connect, verified
         // by the auto-reconnect path; must survive session reloads.
@@ -1687,6 +1816,33 @@ mod tests {
                 .auto_reconnect_atom
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
+    }
+
+    /// Spec Risk row: malformed/corrupted `midi-out-targets` JSON (e.g. a
+    /// downgrade to an older EtherTap build, or a hand-edited preset) must
+    /// fail open to an empty target list, never panic — same posture as
+    /// `initialize()`'s `unwrap_or_default()` fallback for this field.
+    #[test]
+    fn midi_out_targets_malformed_json_falls_back_to_empty_list_not_panic() {
+        let params = EtherTapParams::default();
+        *params.midi_out_targets.lock() = "{not valid json at all".to_string();
+
+        let targets = parse_midi_out_targets(&params.midi_out_targets.lock());
+
+        assert!(targets.is_empty());
+    }
+
+    /// The old `midi-out-device` single-value field is superseded — a fresh
+    /// (default, un-persisted) plugin instance seeds the worker's initial
+    /// device from an empty target list, i.e. `None`.
+    #[test]
+    fn midi_out_targets_empty_default_seeds_no_initial_device() {
+        let params = EtherTapParams::default();
+
+        let targets = parse_midi_out_targets(&params.midi_out_targets.lock());
+        let initial_device = targets.first().map(|t| t.name.clone());
+
+        assert_eq!(initial_device, None);
     }
 
     // ── Restored session state ──────────────────────────────────────────────
@@ -1787,6 +1943,56 @@ mod tests {
                 .any(|c| matches!(c, NetworkCommand::Disconnect)),
             "a genuine rising edge must still dispatch Disconnect"
         );
+    }
+
+    /// Finding 1 regression: `initial_device` is only written once, in
+    /// `Default::default()`, which runs at plugin construction — before a
+    /// host restores persisted VST3 state on session reload. Without a
+    /// post-restore write-through, the MIDI clock worker never learns the
+    /// restored `midi_out_targets` value and never reconnects. Asserts
+    /// `adopt_restored_state()` re-derives the target from the just-restored
+    /// field and pushes it through `device_change_tx` — the same channel
+    /// `SelectMidiDevice`'s editor handler already uses to reach the worker.
+    #[test]
+    fn adopt_restored_state_pushes_restored_midi_target_to_worker() {
+        let mut plugin = EtherTap::default();
+        let (test_dc_tx, test_dc_rx) = crossbeam_channel::bounded(8);
+        plugin.device_change_tx = test_dc_tx;
+
+        let targets = vec![midi_watcher::MidiTargetDescriptor {
+            name: "IAC Driver Bus 1".to_owned(),
+            stable_id: None,
+        }];
+        *plugin.params.midi_out_targets.lock() = serde_json::to_string(&targets).unwrap();
+
+        plugin.adopt_restored_state();
+
+        let received: Vec<Option<String>> = test_dc_rx.try_iter().collect();
+        assert_eq!(
+            received,
+            vec![Some("IAC Driver Bus 1".to_owned())],
+            "adopt_restored_state must push the restored target through \
+             device_change_tx so the worker reconnects after a session reload"
+        );
+    }
+
+    /// A session that persisted an empty target list (no MIDI output
+    /// selected) must still push through the channel — otherwise a worker
+    /// left connected from a *previous* live session (track deactivate/
+    /// reactivate, not a fresh load) would never learn the user cleared
+    /// their selection.
+    #[test]
+    fn adopt_restored_state_pushes_none_for_empty_restored_target_list() {
+        let mut plugin = EtherTap::default();
+        let (test_dc_tx, test_dc_rx) = crossbeam_channel::bounded(8);
+        plugin.device_change_tx = test_dc_tx;
+
+        *plugin.params.midi_out_targets.lock() = "[]".to_string();
+
+        plugin.adopt_restored_state();
+
+        let received: Vec<Option<String>> = test_dc_rx.try_iter().collect();
+        assert_eq!(received, vec![None]);
     }
 
     /// The worker polls an atom for auto_reconnect. initialize() must mirror
@@ -1990,6 +2196,57 @@ mod tests {
             matches!(cmd, NetworkCommand::SyncNow { .. }),
             "SlotScanDone dispatch must send SyncNow, got: {cmd:?}"
         );
+    }
+
+    // ── MIDI clock bar-downbeat detection ──────────────────────────────────
+
+    /// In 4/4 at PPQ 24 a bar is 96 ticks; only multiples of 96 are downbeats.
+    #[test]
+    fn tick_is_bar_downbeat_marks_only_bar_starts_in_four_four() {
+        for bar in 0..4i64 {
+            let k = bar * 96;
+            assert!(
+                tick_is_bar_downbeat(k, 24.0, 0.0, 4.0),
+                "tick {k} is the start of bar {bar} and must be a downbeat"
+            );
+        }
+        // Beats 1-3 of a bar are on-beat but not downbeats.
+        for beat in [24i64, 48, 72, 120, 144, 168] {
+            assert!(
+                !tick_is_bar_downbeat(beat, 24.0, 0.0, 4.0),
+                "tick {beat} is mid-bar and must not be a downbeat"
+            );
+        }
+    }
+
+    /// A buffer that straddles a bar line reports `bar_start_qn` for the bar it
+    /// *started* in, so ticks belonging to the next bar are one full bar past it.
+    /// The modulo comparison must still see them as downbeats.
+    #[test]
+    fn tick_is_bar_downbeat_handles_buffer_straddling_the_bar_line() {
+        // Buffer started in the bar beginning at qn 4; the tick at qn 8 belongs
+        // to the following bar and is a downbeat.
+        assert!(tick_is_bar_downbeat(8 * 24, 24.0, 4.0, 4.0));
+        // The tick one beat before it is not.
+        assert!(!tick_is_bar_downbeat(7 * 24, 24.0, 4.0, 4.0));
+    }
+
+    /// Odd time signatures have fractional bar lengths (7/8 → 3.5 qn); the
+    /// downbeat must follow the signature, not a hardcoded 4 beats.
+    #[test]
+    fn tick_is_bar_downbeat_follows_time_signature() {
+        // 7/8 at PPQ 24: bar = 3.5 qn = 84 ticks.
+        assert!(tick_is_bar_downbeat(0, 24.0, 0.0, 3.5));
+        assert!(tick_is_bar_downbeat(84, 24.0, 0.0, 3.5));
+        assert!(!tick_is_bar_downbeat(72, 24.0, 0.0, 3.5));
+    }
+
+    /// Degenerate transport metadata must not report every tick as a downbeat —
+    /// that would defeat the alignment hold entirely.
+    #[test]
+    fn tick_is_bar_downbeat_rejects_nonpositive_inputs() {
+        assert!(!tick_is_bar_downbeat(0, 0.0, 0.0, 4.0));
+        assert!(!tick_is_bar_downbeat(0, 24.0, 0.0, 0.0));
     }
 
     // ── dispatch() filter edge cases ───────────────────────────────────────

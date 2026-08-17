@@ -205,9 +205,15 @@ pub struct EtherTapParams {
 
     pub midi_clock_ppq_atom: Arc<AtomicU8>,
 
-    // ── MIDI output device (persisted, not automatable — string type) ────
-    #[persist = "midi-out-device"]
-    pub midi_out_device: Arc<Mutex<Option<String>>>,
+    // ── MIDI output targets (persisted, not automatable — JSON string) ───
+    /// JSON-encoded `Vec<crate::midi_watcher::MidiTargetDescriptor>`, order =
+    /// user's target-list order. Superseded the old single-value
+    /// `midi-out-device` field (no migration shim — CLAUDE.md: no
+    /// backwards-compat hacks for internal state). Never carries session-only
+    /// disconnect/suppression state — that's in-memory worker state, not
+    /// persisted (see `docs/spec/multi-output-midi-clock.md`).
+    #[persist = "midi-out-targets"]
+    pub midi_out_targets: Arc<Mutex<String>>,
 
     // ── MIDI auto-connect (automatable + worker-facing atom) ─────────────
     #[id = "midi_auto_connect"]
@@ -315,7 +321,7 @@ impl Default for EtherTapParams {
             midi_clock_enabled_atom: Arc::new(AtomicBool::new(true)),
             midi_clock_ppq: EnumParam::new("MIDI Clock PPQ", Ppq::P24),
             midi_clock_ppq_atom: Arc::new(AtomicU8::new(24)),
-            midi_out_device: Arc::new(Mutex::new(None)),
+            midi_out_targets: Arc::new(Mutex::new("[]".to_string())),
             midi_auto_connect: BoolParam::new("MIDI Auto-Connect", false),
             midi_auto_connect_atom: Arc::new(AtomicBool::new(false)),
             rate_sync_mode: EnumParam::new("Rate Sync Mode", SyncMode::OnChange),

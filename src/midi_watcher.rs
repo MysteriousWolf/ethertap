@@ -6,6 +6,8 @@ use nice_plug::nice_error;
 use nice_plug::nice_trace;
 #[cfg(not(target_os = "macos"))]
 use nice_plug::nice_warn;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 /// MIDI device hot-plug watcher.
 ///
@@ -142,7 +144,7 @@ pub const POLL_INTERVAL_SECS: u64 = 2;
 /// (midir enumeration, no coremidi) always carry `stable_id: None`. This is a
 /// fallback to name-only matching, not a regression: today's matching is
 /// 100% name-based everywhere.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiTargetDescriptor {
     pub name: String,
     pub stable_id: Option<u32>,
@@ -198,6 +200,15 @@ pub struct MidiWatcherChannels {
     /// `last_update_ts` would be 0 even though the broadcast already landed.
     /// Write-once-true, never reset to `false`.
     pub has_update: Arc<AtomicBool>,
+    /// Device list from the most recent broadcast (empty until the first
+    /// enumeration completes). The channel receivers only carry *new*
+    /// broadcasts — a device list unchanged since the last one never gets
+    /// resent (see `BroadcastPlanner::decide`'s `SkipUnchanged` branch) — so
+    /// a consumer created after the initial broadcast (e.g. the editor,
+    /// rebuilt from scratch every time the host reopens the plugin window)
+    /// needs a synchronous way to read the current list instead of racing a
+    /// channel that may never fire again.
+    pub last_devices: Arc<Mutex<Vec<String>>>,
 }
 
 /// Spawns a background device watcher and returns two receivers (editor +
@@ -209,9 +220,16 @@ pub fn spawn() -> MidiWatcherChannels {
     let shutdown = Arc::new(AtomicBool::new(false));
     let last_update_ts = Arc::new(AtomicU64::new(0));
     let has_update = Arc::new(AtomicBool::new(false));
+    let last_devices = Arc::new(Mutex::new(Vec::new()));
 
     #[cfg(target_os = "macos")]
-    spawn_macos(ed_tx, wk_tx, last_update_ts.clone(), has_update.clone());
+    spawn_macos(
+        ed_tx,
+        wk_tx,
+        last_update_ts.clone(),
+        has_update.clone(),
+        last_devices.clone(),
+    );
 
     #[cfg(not(target_os = "macos"))]
     spawn_polling(
@@ -220,6 +238,7 @@ pub fn spawn() -> MidiWatcherChannels {
         shutdown.clone(),
         last_update_ts.clone(),
         has_update.clone(),
+        last_devices.clone(),
     );
 
     MidiWatcherChannels {
@@ -228,6 +247,7 @@ pub fn spawn() -> MidiWatcherChannels {
         shutdown,
         last_update_ts,
         has_update,
+        last_devices,
     }
 }
 
@@ -270,6 +290,7 @@ fn spawn_macos(
     wk_tx: Sender<Vec<String>>,
     last_update_ts: Arc<AtomicU64>,
     has_update: Arc<AtomicBool>,
+    last_devices: Arc<Mutex<Vec<String>>>,
 ) {
     if let Err(e) = std::thread::Builder::new()
         .name("ethertap-midi-watch".into())
@@ -315,6 +336,7 @@ fn spawn_macos(
             // what publishes these Relaxed stores.
             last_update_ts.store(crate::network::now_ms(), Ordering::Relaxed);
             has_update.store(true, Ordering::Relaxed);
+            *last_devices.lock() = initial_devices.clone();
             let _ = ed_tx.try_send(initial_devices.clone());
             let _ = wk_tx.try_send(initial_devices.clone());
 
@@ -357,6 +379,7 @@ fn spawn_macos(
                     // above for why.
                     last_update_ts.store(crate::network::now_ms(), Ordering::Relaxed);
                     has_update.store(true, Ordering::Relaxed);
+                    *last_devices.lock() = devices.clone();
                     // `try_send` on a full channel silently drops this
                     // broadcast (the editor drains only while its GUI is
                     // open). No consumer-side plumbing needed to fix that:
@@ -409,6 +432,7 @@ fn spawn_polling(
     shutdown: Arc<AtomicBool>,
     last_update_ts: Arc<AtomicU64>,
     has_update: Arc<AtomicBool>,
+    last_devices: Arc<Mutex<Vec<String>>>,
 ) {
     if let Err(e) = std::thread::Builder::new()
         .name("ethertap-midi-watch".into())
@@ -423,6 +447,7 @@ fn spawn_polling(
             // what publishes these Relaxed stores.
             last_update_ts.store(crate::network::now_ms(), Ordering::Relaxed);
             has_update.store(true, Ordering::Relaxed);
+            *last_devices.lock() = initial.clone();
             let _ = ed_tx.try_send(initial.clone());
             let _ = wk_tx.try_send(initial);
 
@@ -435,6 +460,7 @@ fn spawn_polling(
                 let devices = scan_ports();
                 last_update_ts.store(crate::network::now_ms(), Ordering::Relaxed);
                 has_update.store(true, Ordering::Relaxed);
+                *last_devices.lock() = devices.clone();
                 let _ = ed_tx.try_send(devices.clone());
                 let _ = wk_tx.try_send(devices);
             }

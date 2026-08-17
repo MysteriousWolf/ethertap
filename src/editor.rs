@@ -287,6 +287,21 @@ fn vgap(px: f32) -> Space {
     Space::new().height(px)
 }
 
+/// Resolve the device name the single-device MIDI picker should display:
+/// the worker's live auto-pick (`autopick`) if set, mirroring
+/// `connected_device`'s worker→GUI write-through pattern — otherwise the
+/// first entry of the persisted `midi_out_targets` JSON list.
+fn current_out_device_display(
+    autopick: &Mutex<Option<String>>,
+    targets_json: &str,
+) -> Option<String> {
+    autopick.lock().clone().or_else(|| {
+        let targets: Vec<crate::midi_watcher::MidiTargetDescriptor> =
+            serde_json::from_str(targets_json).unwrap_or_default();
+        targets.into_iter().next().map(|t| t.name)
+    })
+}
+
 // ─── Bounded-width MIDI clock stat formatters ────────────────────────────────
 // Real hardware jitter tops out around 10ms; the dummy/mock backend used in
 // tests can emit pathological 6-digit µs jitter. Formatting raw µs/ms values
@@ -698,6 +713,12 @@ pub struct EditorData {
     pub cmd_tx: crossbeam_channel::Sender<NetworkCommand>,
     /// Notifies the MIDI clock worker when the user changes the output device.
     pub device_change_tx: crossbeam_channel::Sender<Option<String>>,
+    /// GUI-visible write-through target for the MIDI clock worker's
+    /// auto-connect pick (mirrors `connected_device`'s worker→GUI pattern).
+    /// Read as an override on top of the persisted `midi_out_targets` field
+    /// so the single-device picker reflects an auto-pick immediately, before
+    /// (if ever) the editor writes the pick back into `midi_out_targets`.
+    pub midi_out_device_autopick: Arc<Mutex<Option<String>>>,
     /// Receives MIDI device hot-plug notifications from midi_watcher.
     pub midi_device_rx: Arc<crossbeam_channel::Receiver<Vec<String>>>,
     /// Millisecond timestamp of the last MIDI device-list broadcast (0 = never).
@@ -818,6 +839,7 @@ pub(crate) fn create_editor(plugin: &crate::EtherTap) -> Option<Box<dyn Editor>>
         scan_generation: plugin.scan_generation.clone(),
         cmd_tx: plugin.cmd_tx.clone(),
         device_change_tx: plugin.device_change_tx.clone(),
+        midi_out_device_autopick: plugin.midi_out_device_autopick.clone(),
         midi_bridge_connected: plugin.midi_bridge_connected.clone(),
         midi_bridge_connecting: plugin.midi_bridge_connecting.clone(),
         midi_clock_stats: plugin.midi_clock_stats.clone(),
@@ -1021,7 +1043,15 @@ impl EtherTapEditor {
                 } else {
                     Some(name)
                 };
-                *data.params.midi_out_device.lock() = device.clone();
+                let targets: Vec<crate::midi_watcher::MidiTargetDescriptor> = match &device {
+                    Some(name) => vec![crate::midi_watcher::MidiTargetDescriptor {
+                        name: name.clone(),
+                        stable_id: None,
+                    }],
+                    None => Vec::new(),
+                };
+                *data.params.midi_out_targets.lock() =
+                    serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
                 let _ = data.device_change_tx.try_send(device);
                 self.show_midi_picker = false;
             }
@@ -1887,7 +1917,14 @@ impl EtherTapEditor {
 
         // ── Row 1: device picker (Fill) + auto-connect + PPQ ──────────────
         // ── Row 2: clock enable toggle + jitter stats (right-aligned) ─────
-        let current_out_device = data.params.midi_out_device.lock().clone();
+        // The worker's live auto-pick (if any) overrides the persisted field's
+        // display — mirrors `connected_device`'s worker→GUI write-through
+        // pattern so the picker reflects an auto-connect immediately, without
+        // waiting for the editor's own write-through into `midi_out_targets`.
+        let current_out_device: Option<String> = current_out_device_display(
+            &data.midi_out_device_autopick,
+            &data.params.midi_out_targets.lock(),
+        );
         let bridge_conn = data.midi_bridge_connected.load(Ordering::Acquire);
         let bridge_connecting = data.midi_bridge_connecting.load(Ordering::Acquire);
         let device_selected = current_out_device.is_some();
@@ -2718,6 +2755,48 @@ fn lighten(style: button::Style, delta: f32) -> button::Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Finding 2 (checkpoint 2, iteration 2): the MIDI clock worker's
+    // auto-connect pick must be observable from the editor's own read path,
+    // not just from the worker's internal field — otherwise the single-device
+    // picker silently stops reflecting "GUI reflects the worker's auto-pick"
+    // once the persisted field moved from a single value to a JSON list.
+    #[test]
+    fn current_out_device_display_prefers_live_autopick_over_persisted_field() {
+        let autopick = Mutex::new(Some("Auto-Picked Port".to_string()));
+        let targets = vec![crate::midi_watcher::MidiTargetDescriptor {
+            name: "Persisted Port".to_string(),
+            stable_id: None,
+        }];
+        let json = serde_json::to_string(&targets).unwrap();
+
+        assert_eq!(
+            current_out_device_display(&autopick, &json),
+            Some("Auto-Picked Port".to_string()),
+            "a live worker auto-pick must override the persisted field's display"
+        );
+    }
+
+    #[test]
+    fn current_out_device_display_falls_back_to_persisted_field_when_no_autopick() {
+        let autopick = Mutex::new(None);
+        let targets = vec![crate::midi_watcher::MidiTargetDescriptor {
+            name: "Persisted Port".to_string(),
+            stable_id: None,
+        }];
+        let json = serde_json::to_string(&targets).unwrap();
+
+        assert_eq!(
+            current_out_device_display(&autopick, &json),
+            Some("Persisted Port".to_string())
+        );
+    }
+
+    #[test]
+    fn current_out_device_display_none_when_neither_set() {
+        let autopick = Mutex::new(None);
+        assert_eq!(current_out_device_display(&autopick, "[]"), None);
+    }
 
     // format_jitter_us must never render past its documented 7-char budget,
     // regardless of how pathological the input (the mock/dummy MIDI backend

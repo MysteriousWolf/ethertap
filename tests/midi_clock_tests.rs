@@ -35,7 +35,7 @@ fn clock_ticks_reach_loopback_sink_with_zero_drops() {
 
     // Select the sink as the output device — same path the editor's device
     // picker takes: persist the name, notify the worker.
-    *params.midi_out_device.lock() = Some(sink_name.clone());
+    *params.midi_out_targets.lock() = format!(r#"[{{"name":"{}","stable_id":null}}]"#, sink_name);
     handles
         .device_change_tx
         .send(Some(sink_name.clone()))
