@@ -50,6 +50,11 @@ EtherTap is a **Status-Aware Proxy** with a "Human-in-the-loop" approach:
 | `hardware_float` | network → editor | `Arc<AtomicU32>` | f32 bits via `f32::to/from_bits` |
 | `host_bpm` | audio → editor | `Arc<AtomicU32>` | f32 bits |
 | `tx/rx_activity_ts` | audio → editor | `Arc<AtomicU64>` | ms since epoch for LED pulse |
+| `midi_out_targets` | editor ↔ persisted params | `Arc<Mutex<String>>` | `#[persist = "midi-out-targets"]` in `src/params.rs`; JSON-encoded `Vec<MidiTargetDescriptor>`, ordered = user's target-list order |
+| `device_change_tx` / `device_change_rx` | editor → worker | `Sender<Vec<MidiTargetDescriptor>>` / `Receiver<Vec<MidiTargetDescriptor>>` | full-list REPLACE; also pushed by `adopt_restored_state()` on session reload. Worker merges via `merge_targets()` in `src/midi_clock.rs`, preserving connection/suppressed state for descriptors still present |
+| `disconnect_tx` / `disconnect_rx` | editor → worker | `Sender<MidiTargetDescriptor>` / `Receiver<MidiTargetDescriptor>` | bounded(16); session-only disconnect — worker matches via `midi_watcher::matches()` and calls `Target::suppress()`; does not touch `midi_out_targets`, clears on restart or remove+re-add |
+| `midi_out_device_autopick` | worker → editor | `Arc<Mutex<Option<String>>>` | mirrors `last_device`'s pattern; read by `current_out_device_display()` in `src/editor.rs`, preferred over the persisted field's first entry |
+| `midi_bridge_connected` / `midi_bridge_connecting` | worker → editor | `Arc<AtomicBool>` | (`bridge_connected`/`bridge_connecting` inside `MidiClockWorker`) derived from the "display primary" target (index 0 of the ordered list, any type); distinct from the "passthrough primary" (first HARDWARE entry, used for MIDI input bridging via `try_connect_in`), which is `src/midi_clock.rs`-internal only (`passthrough_primary_idx`) |
 
 **Never** add a `std::sync::Mutex` or `tokio::sync::Mutex` to the hot path.
 
