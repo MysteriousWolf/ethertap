@@ -109,3 +109,32 @@ Suggested build order: 1 → 2 → 3 → 4a → 4b → 5 (identity and persisten
 **Why:** Checkpoint 4a's implementation (commit `db60e1e`) discovered that no checkpoint in this spec — nor the design doc — actually specifies where "recently used" device history (design doc's state (d): "known device from history, NOT currently targeted") is supposed to come from or be persisted. `classify_available_devices` (the read-only classification helper) was built and tested correctly, but its 4a call site has no history data to pass it, so the "recently used" section renders permanently empty. Checkpoint 4b's original wording assumed this data source would already exist by the time it runs — it doesn't, and building device-history persistence (what counts as "history," how long entries are retained, where they're persisted) is its own small design decision, not something to fold silently into 4b's add/remove/reorder scope. Tracked as follow-up `F-3` in the implementation scratchpad; a future spec amendment (or a new checkpoint) should scope the actual history mechanism before "add from recently-used" can be built.
 
 **Superseded:** The original Checkpoint 4b row read: "add (from recently-used or newly-scanned — recently-used re-add appends to the end of the target list, matching today's position-append add order, per the design doc's 'restores original position-append' rule), remove, session-only disconnect, up/down reorder handlers..."
+
+## Implementation log
+
+### Shipped — 2026-08-18
+
+Built across 14 iterations of `/subagent-implementation`, spanning 10 checkpoints (6 original build-order + 2 rounds of follow-up-driven checkpoints added after finalization surfaced review findings). Commits (chronological):
+
+- `4446d9e` — CP1: device descriptor + identity matching (`MidiTargetDescriptor`, `matches()`)
+- `9280e07` — CP2: persisted ordered target list, drop `midi-out-device`; fixed a mid-implementation reload-reconnect bug (worker only ever seeded once at construction, not on host restore)
+- `b3a91dd` — CP3: worker multi-target fan-out, per-target `Backoff`, passthrough-primary; fixed a mid-implementation reload-truncation bug (`adopt_restored_state()` only pushed the first target)
+- `db60e1e` — CP4a: editor target-list skeleton, old single-device picker teardown
+- `3822b94` — CP4b: add/remove/disconnect/reorder wired; fixed a mid-implementation bug where any unrelated list edit silently cleared a different target's session-only disconnect
+- `61c7458` — CP6: per-target live status for every row, not just the primary (closes F-2)
+- `040b367` — CP7: `stable_id` reaches the live device-scan path end-to-end (closes F-1)
+- `eed44fc` — CP8: device-history persistence, unblocks "Recently used" (closes F-3)
+- `b8bf57d` — CP9: reconnect uses the live-scanned current name after an OS rename, not the stale saved name (closes F-5)
+- `c297540` — CP10: polish pass — stale comments, missing malformed-JSON test (closes F-4, F-6, F-7)
+- `3fb373d`, `fc05acd`, `07e34e9` — CLAUDE.md + spec doc updates accompanying the above
+
+**Out-of-scope work performed during this build:**
+- None beyond what each checkpoint's spec row authorized. Two narrow, explicitly-flagged exceptions were forced by cross-cutting type/field changes: Checkpoint 2's field rename required a 2-line compile-compat patch to `src/editor.rs`'s then-still-live single-device picker (predates this spec); Checkpoint 3's channel-type widening required one call site in `src/editor.rs`. Both logged in `STATE.md` at the time, both minimal.
+
+**Unforeseens — surprises that emerged during implementation:**
+- The original 6-checkpoint plan shipped with 3 known, deliberately-scoped v1 simplifications (F-1/F-2/F-3), each because no checkpoint in the spec owned closing them. Rather than leave them as permanent gaps, the user chose "fix now" for all three at finalization, and again for a further round (F-4 through F-7) surfaced by those checkpoints' own reviews — hence checkpoints 6-10 beyond the original plan.
+- Two reload/restore-path bugs (Checkpoint 2, Checkpoint 3) and one cross-target state-corruption bug (Checkpoint 4b) were caught by reviewer scrutiny before ever reaching a commit — none were user-reported, all were found by dispatching an independent reviewer against every implementer pass.
+- One prior checkpoint's own test (Checkpoint 7's rename-detection test) turned out to pass by construction accident — its fixture happened to register a test port under both the old and new name, so it validated presence-detection but not the actual reconnect-with-new-name behavior Checkpoint 9 later added. Caught and repaired during Checkpoint 9's review.
+
+**Deferred items still open:**
+- None. All follow-ups (F-1 through F-7) were resolved within this implementation run.
