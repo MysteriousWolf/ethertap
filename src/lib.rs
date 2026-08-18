@@ -122,7 +122,7 @@ pub struct EtherTap {
     /// Current host BPM stored as u32 bits (f32::from_bits).
     host_bpm: Arc<AtomicU32>,
     /// Receiver for MIDI device list changes (from midi_watcher).
-    midi_device_rx: Arc<crossbeam_channel::Receiver<Vec<String>>>,
+    midi_device_rx: Arc<crossbeam_channel::Receiver<Vec<midi_watcher::MidiTargetDescriptor>>>,
     /// Millisecond timestamp of the last MIDI device-list broadcast (from midi_watcher).
     midi_last_update_ts: Arc<AtomicU64>,
     /// True once the initial MIDI device-list broadcast has landed (from midi_watcher).
@@ -131,7 +131,7 @@ pub struct EtherTap {
     /// synchronously so a freshly (re)opened editor can seed its picker
     /// immediately instead of waiting for a channel broadcast that only
     /// fires again on an actual topology change.
-    midi_last_devices: Arc<Mutex<Vec<String>>>,
+    midi_last_devices: Arc<Mutex<Vec<midi_watcher::MidiTargetDescriptor>>>,
     /// Bitmask: bit n set ↔ slot (n+1) is BPM-compatible. Written by network worker.
     compatible_slots: Arc<AtomicU8>,
     /// Bitmask: bit n set ↔ slot (n+1) is occupied. Written by network worker.

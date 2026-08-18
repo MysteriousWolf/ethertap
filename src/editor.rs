@@ -92,24 +92,6 @@ mod icon {
     pub const CLOCK: &str = "\u{ed1c}"; // si-Clock-Circle — MIDI clock
 }
 
-// ─── MIDI out device sentinel ─────────────────────────────────────────────────
-
-/// Displayed in the device PickList when no physical device is selected.
-const MIDI_OUT_NONE: &str = "\u{2014} None \u{2014}";
-
-/// Prefix a raw device-name list with the `MIDI_OUT_NONE` sentinel and drop
-/// EtherTap's own virtual clock port, ready for display in the picker.
-fn midi_port_list(ports: &[String]) -> Vec<String> {
-    let mut list = vec![MIDI_OUT_NONE.to_string()];
-    list.extend(
-        ports
-            .iter()
-            .filter(|n| n.as_str() != "EtherTap MIDI Clock")
-            .cloned(),
-    );
-    list
-}
-
 // ─── Palette ─────────────────────────────────────────────────────────────────
 //
 // Edit ONLY the colour values inside `Palette::dark()` to restyle the entire
@@ -384,21 +366,29 @@ fn passthrough_primary_name<'a>(
 /// The split is real classification logic (testable, ready for a future
 /// history source) rather than a stub, so the "new" bucket degrades
 /// gracefully to "everything not yet targeted" in the meantime.
+///
+/// `new_devices` returns full descriptors (not just names) — Checkpoint 7:
+/// the only bucket with a working add action needs to carry `stable_id`
+/// through into `AddMidiTarget`, not re-wrap a bare name. `recently_used`
+/// stays name-only since it has no working add action yet (follow-up F-3).
 fn classify_available_devices<'a>(
-    live: &'a [String],
+    live: &'a [crate::midi_watcher::MidiTargetDescriptor],
     targeted: &[String],
     history: &[String],
-) -> (Vec<&'a str>, Vec<&'a str>) {
+) -> (
+    Vec<&'a str>,
+    Vec<&'a crate::midi_watcher::MidiTargetDescriptor>,
+) {
     let mut recently_used = Vec::new();
     let mut new_devices = Vec::new();
-    for name in live {
-        if targeted.iter().any(|t| t == name) {
+    for d in live {
+        if targeted.iter().any(|t| t == &d.name) {
             continue;
         }
-        if history.iter().any(|h| h == name) {
-            recently_used.push(name.as_str());
+        if history.iter().any(|h| h == &d.name) {
+            recently_used.push(d.name.as_str());
         } else {
-            new_devices.push(name.as_str());
+            new_devices.push(d);
         }
     }
     (recently_used, new_devices)
@@ -412,20 +402,15 @@ fn classify_available_devices<'a>(
 
 /// Appends a newly-scanned device (design doc's state (e)) to the end of the
 /// target list — "position-append" order, matching the old single-device
-/// picker's add behavior. `stable_id` is left `None`: live-scanned port names
-/// carry no stable ID today (see `handle_port_scan`'s doc in
-/// `src/midi_clock.rs` — enriching the watcher broadcast is out of this
-/// checkpoint's scope), so this mirrors the same degrade-to-name-only
-/// behavior already in place everywhere else a target is constructed from a
-/// live scan result.
+/// picker's add behavior. Takes the full live descriptor (Checkpoint 7) so a
+/// macOS hardware port's `stable_id` is carried straight into the target
+/// list, instead of being re-wrapped into a `stable_id: None` entry built
+/// from just its name.
 fn add_target(
     mut targets: Vec<crate::midi_watcher::MidiTargetDescriptor>,
-    name: &str,
+    descriptor: crate::midi_watcher::MidiTargetDescriptor,
 ) -> Vec<crate::midi_watcher::MidiTargetDescriptor> {
-    targets.push(crate::midi_watcher::MidiTargetDescriptor {
-        name: name.to_string(),
-        stable_id: None,
-    });
+    targets.push(descriptor);
     targets
 }
 
@@ -920,7 +905,8 @@ pub struct EditorData {
     /// (if ever) the editor writes the pick back into `midi_out_targets`.
     pub midi_out_device_autopick: Arc<Mutex<Option<String>>>,
     /// Receives MIDI device hot-plug notifications from midi_watcher.
-    pub midi_device_rx: Arc<crossbeam_channel::Receiver<Vec<String>>>,
+    pub midi_device_rx:
+        Arc<crossbeam_channel::Receiver<Vec<crate::midi_watcher::MidiTargetDescriptor>>>,
     /// Millisecond timestamp of the last MIDI device-list broadcast (0 = never).
     pub midi_last_update_ts: Arc<AtomicU64>,
     /// True once the initial MIDI device-list broadcast has landed.
@@ -931,7 +917,7 @@ pub struct EditorData {
     /// actually changes, so a freshly (re)opened editor waiting on the
     /// channel alone could sit empty indefinitely if nothing changed since
     /// the last broadcast.
-    pub midi_last_devices: Arc<Mutex<Vec<String>>>,
+    pub midi_last_devices: Arc<Mutex<Vec<crate::midi_watcher::MidiTargetDescriptor>>>,
     /// True when the worker has an active connection to the selected MIDI output.
     pub midi_bridge_connected: Arc<AtomicBool>,
     /// True while the worker is attempting to reconnect to the selected MIDI output.
@@ -1075,8 +1061,11 @@ pub(crate) fn create_editor(plugin: &crate::EtherTap) -> Option<Box<dyn Editor>>
 struct EtherTapEditor {
     editor_state: EditorState<Arc<EditorData>>,
     nice_ctx: NiceGuiContext,
-    /// Available MIDI output port names — first entry is always the sentinel.
-    midi_out_ports: Vec<String>,
+    /// Available MIDI output ports from the most recent watcher broadcast —
+    /// carries a real `stable_id` on macOS hardware entries (Checkpoint 7),
+    /// so an "Available to add" selection preserves it into the target list
+    /// instead of re-wrapping a bare name.
+    midi_out_ports: Vec<crate::midi_watcher::MidiTargetDescriptor>,
     show_midi_targets: bool,
     show_scan_results: bool,
     /// ms-since-epoch when the last ScanTargets command was dispatched.
@@ -1114,10 +1103,11 @@ enum Message {
     SetClockPpq(Ppq),
     /// Open/close the MIDI target-list modal dialog.
     ToggleMidiTargets,
-    /// Add a newly-scanned device (name) to the persisted target list —
+    /// Add a newly-scanned device (full descriptor, carrying `stable_id` if
+    /// the live scan had one — Checkpoint 7) to the persisted target list —
     /// appended at the end (position-append), same order convention the old
     /// single-device picker used.
-    AddMidiTarget(String),
+    AddMidiTarget(crate::midi_watcher::MidiTargetDescriptor),
     /// Remove the target at this index from the persisted list.
     RemoveMidiTarget(usize),
     /// Session-only manual disconnect for the target at this index — does
@@ -1156,7 +1146,7 @@ impl EtherTapEditor {
         // actually changes, so a freshly (re)opened editor waiting on that
         // channel alone could sit empty forever if nothing has changed since
         // the last broadcast.
-        let midi_out_ports = midi_port_list(&editor_state.midi_last_devices.lock());
+        let midi_out_ports = editor_state.midi_last_devices.lock().clone();
         Self {
             editor_state,
             nice_ctx,
@@ -1270,9 +1260,9 @@ impl EtherTapEditor {
             Message::ToggleMidiTargets => {
                 self.show_midi_targets = !self.show_midi_targets;
             }
-            Message::AddMidiTarget(name) => {
+            Message::AddMidiTarget(descriptor) => {
                 let targets = current_targets(&data.params.midi_out_targets.lock());
-                write_through_targets(data, add_target(targets, &name));
+                write_through_targets(data, add_target(targets, descriptor));
             }
             Message::RemoveMidiTarget(index) => {
                 let targets = current_targets(&data.params.midi_out_targets.lock());
@@ -1331,7 +1321,7 @@ impl EtherTapEditor {
                 // On macOS these arrive via CoreMIDI callback (no polling);
                 // on other platforms the watcher polls internally at 2 s.
                 while let Ok(ports) = data.midi_device_rx.try_recv() {
-                    self.midi_out_ports = midi_port_list(&ports);
+                    self.midi_out_ports = ports;
                 }
                 // Drain MIDI clock drop counter written by the audio thread.
                 let drops = data.midi_clock_drop_count.swap(0, Ordering::Relaxed);
@@ -1684,19 +1674,13 @@ impl EtherTapEditor {
             }
 
             // ── Available to add: recently used / new ─────────────────────
-            let live_names: Vec<String> = self
-                .midi_out_ports
-                .iter()
-                .filter(|n| n.as_str() != MIDI_OUT_NONE)
-                .cloned()
-                .collect();
             let targeted_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
             // `history` is empty — no persisted device-history data source
             // exists yet in this codebase (out of this spec's scope to add);
             // every not-currently-targeted live device is classified "new"
             // until one lands. See report's judgment-call notes.
             let (recently_used, new_devices) =
-                classify_available_devices(&live_names, &targeted_names, &[]);
+                classify_available_devices(&self.midi_out_ports, &targeted_names, &[]);
 
             modal_col = modal_col.push(vgap(4.0));
             modal_col = modal_col.push(t!("RECENTLY USED").size(8).color(PALETTE.text_dim));
@@ -1719,20 +1703,23 @@ impl EtherTapEditor {
             if new_devices.is_empty() {
                 modal_col = modal_col.push(t!("\u{2014}").size(9).color(PALETTE.surface_border));
             } else {
-                for name in &new_devices {
+                for d in &new_devices {
                     // Only newly-scanned devices (state e) get a working add
                     // action this checkpoint — "recently used" (state d,
                     // above) stays non-interactive until a device-history
-                    // data source exists (follow-up F-3).
+                    // data source exists (follow-up F-3). `(*d).clone()`
+                    // carries the live descriptor's `stable_id` straight
+                    // into the target list (Checkpoint 7) instead of
+                    // re-wrapping just the name.
                     modal_col = modal_col.push(
                         Button::new(
                             Row::new()
                                 .push(t!("+").size(10).color(PALETTE.text_dim))
                                 .push(hgap(4.0))
-                                .push(t!(name.to_string()).size(9).color(PALETTE.text))
+                                .push(t!(d.name.clone()).size(9).color(PALETTE.text))
                                 .align_y(Alignment::Center),
                         )
-                        .on_press(Message::AddMidiTarget(name.to_string()))
+                        .on_press(Message::AddMidiTarget((*d).clone()))
                         .style(ghost_btn_style)
                         .padding([1, 2]),
                     );
@@ -2367,7 +2354,9 @@ impl EtherTapEditor {
                 }),
             )
         } else {
-            let count = self.midi_out_ports.len().saturating_sub(1);
+            // No sentinel entry any more (the old picker's "— None —" row is
+            // gone, torn down with it) — count is the raw live-scanned list.
+            let count = self.midi_out_ports.len();
             let label = if count == 0 {
                 "Select".to_string()
             } else {
@@ -3278,31 +3267,56 @@ mod tests {
 
     // ── classify_available_devices (Checkpoint 4a) ─────────────────────────
 
+    /// Collects `new_devices`' names for assertion convenience — the return
+    /// type is now `Vec<&MidiTargetDescriptor>` (Checkpoint 7), not
+    /// `Vec<&str>`, so tests can also assert on `stable_id`.
+    fn names_of<'a>(devices: &[&'a crate::midi_watcher::MidiTargetDescriptor]) -> Vec<&'a str> {
+        devices.iter().map(|d| d.name.as_str()).collect()
+    }
+
     #[test]
     fn classify_available_devices_excludes_already_targeted() {
-        let live = vec!["A".to_string(), "B".to_string()];
+        let live = vec![desc("A"), desc("B")];
         let targeted = vec!["A".to_string()];
         let (recently_used, new_devices) = classify_available_devices(&live, &targeted, &[]);
         assert!(recently_used.is_empty());
-        assert_eq!(new_devices, vec!["B"]);
+        assert_eq!(names_of(&new_devices), vec!["B"]);
     }
 
     #[test]
     fn classify_available_devices_splits_history_vs_new() {
-        let live = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let live = vec![desc("A"), desc("B"), desc("C")];
         let targeted = vec![];
         let history = vec!["B".to_string()];
         let (recently_used, new_devices) = classify_available_devices(&live, &targeted, &history);
         assert_eq!(recently_used, vec!["B"]);
-        assert_eq!(new_devices, vec!["A", "C"]);
+        assert_eq!(names_of(&new_devices), vec!["A", "C"]);
     }
 
     #[test]
     fn classify_available_devices_empty_history_puts_everything_in_new() {
-        let live = vec!["A".to_string(), "B".to_string()];
+        let live = vec![desc("A"), desc("B")];
         let (recently_used, new_devices) = classify_available_devices(&live, &[], &[]);
         assert!(recently_used.is_empty());
-        assert_eq!(new_devices, vec!["A", "B"]);
+        assert_eq!(names_of(&new_devices), vec!["A", "B"]);
+    }
+
+    /// Checkpoint 7 success criterion (editor side): a live-scanned macOS
+    /// hardware descriptor's `stable_id` must survive `classify_available_devices`
+    /// into the "new" bucket — not just its name — so `AddMidiTarget` can
+    /// carry it into the persisted target list.
+    #[test]
+    fn classify_available_devices_new_bucket_preserves_stable_id() {
+        let live = vec![crate::midi_watcher::MidiTargetDescriptor {
+            name: "Hardware With Id".to_string(),
+            stable_id: Some(42),
+        }];
+        let (_, new_devices) = classify_available_devices(&live, &[], &[]);
+        assert_eq!(
+            new_devices[0].stable_id,
+            Some(42),
+            "new_devices must carry the live descriptor's stable_id, not just its name"
+        );
     }
 
     // ── add/remove/reorder target-list mutation helpers (Checkpoint 4b) ────
@@ -3317,7 +3331,7 @@ mod tests {
     #[test]
     fn add_target_appends_to_end_with_no_stable_id() {
         let targets = vec![td("A")];
-        let result = add_target(targets, "B");
+        let result = add_target(targets, td("B"));
         assert_eq!(result.len(), 2);
         assert_eq!(result[1].name, "B");
         assert_eq!(result[1].stable_id, None);
@@ -3325,9 +3339,24 @@ mod tests {
 
     #[test]
     fn add_target_on_empty_list_becomes_sole_entry() {
-        let result = add_target(Vec::new(), "A");
+        let result = add_target(Vec::new(), td("A"));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "A");
+    }
+
+    /// Checkpoint 7: `add_target` must carry a live descriptor's `stable_id`
+    /// straight through into the target list — no re-wrap into
+    /// `stable_id: None`.
+    #[test]
+    fn add_target_preserves_stable_id_from_live_descriptor() {
+        let result = add_target(
+            Vec::new(),
+            crate::midi_watcher::MidiTargetDescriptor {
+                name: "Hardware With Id".to_string(),
+                stable_id: Some(7),
+            },
+        );
+        assert_eq!(result[0].stable_id, Some(7));
     }
 
     #[test]

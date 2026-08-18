@@ -185,7 +185,7 @@ pub struct MidiClockWorker {
     /// match; does not touch the persisted `midi_out_targets` field (design
     /// doc: "Manual disconnect vs. target-list membership").
     disconnect_rx: Receiver<MidiTargetDescriptor>,
-    device_watch_rx: Receiver<Vec<String>>,
+    device_watch_rx: Receiver<Vec<MidiTargetDescriptor>>,
     initial_targets: Vec<MidiTargetDescriptor>,
     /// Display/GUI status, derived from `targets[0]` (any type — hardware or
     /// loopback), matching the still-live single-device picker's "first
@@ -218,7 +218,7 @@ impl MidiClockWorker {
         clock_rx: Receiver<ClockMsg>,
         device_change_rx: Receiver<Vec<MidiTargetDescriptor>>,
         disconnect_rx: Receiver<MidiTargetDescriptor>,
-        device_watch_rx: Receiver<Vec<String>>,
+        device_watch_rx: Receiver<Vec<MidiTargetDescriptor>>,
         initial_targets: Vec<MidiTargetDescriptor>,
         bridge_connected: Arc<AtomicBool>,
         bridge_connecting: Arc<AtomicBool>,
@@ -693,7 +693,7 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
         connect_targets(&worker.initial_targets, &pass_tx, &pass_drop_count);
     update_display_status(&targets, &worker);
 
-    let mut known_ports: Vec<String> = Vec::new();
+    let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
 
     // ── Inter-pulse timing stats ─ rolling STAT_WINDOW (256) sample ring ──────
     let mut last_send: Option<Instant> = None;
@@ -888,11 +888,19 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                     recv(port_scan_timer) -> _ => {
                         // On macOS the notification callback is the primary trigger; the
                         // timer is a 30 s recovery fallback.  On non-macOS it runs every 1 s.
-                        let ports_now: Vec<String> =
+                        // midir's generic port enumeration has no coremidi unique_id() access
+                        // (unlike `midi_watcher`'s macOS notification path), so this fallback
+                        // scan always carries `stable_id: None` — degrades to name matching
+                        // via `midi_watcher::matches`'s fallback arm, same as today.
+                        let ports_now: Vec<MidiTargetDescriptor> =
                             if let Ok(out) = midir::MidiOutput::new("EtherTap-Scan") {
                                 out.ports()
                                     .iter()
                                     .filter_map(|p| out.port_name(p).ok())
+                                    .map(|name| MidiTargetDescriptor {
+                                        name,
+                                        stable_id: None,
+                                    })
                                     .collect()
                             } else {
                                 Vec::new()
@@ -917,18 +925,16 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
 /// disconnect pass per target in `targets` (Checkpoint 3: multi-target
 /// fan-out) using [`midi_watcher::matches`] rather than raw name equality.
 ///
-/// Live-scanned ports (`ports_now`, from `midir::MidiOutput::ports()`) carry
-/// no `stable_id` — enriching the watcher's broadcast channels with it would
-/// mean widening `MidiWatcherChannels` from `Vec<String>` to
-/// `Vec<MidiTargetDescriptor>`, which ripples into the editor's device-list
-/// consumers (out of scope here — Checkpoint 4a/4b territory). `matches()`
-/// degrades gracefully to name equality against these lists in the meantime
-/// (its `(Some, None)`/`(None, _)` fallback arm) — identical behavior to
-/// today, now routed through the one shared matching function so future
-/// enrichment of the live-scan side is a drop-in win.
+/// `ports_now` carries real `stable_id`s when it originates from the
+/// watcher's macOS notification path (`midi_watcher::MidiWatcherChannels`,
+/// enriched by `enumerate_target_descriptors()` — Checkpoint 7); the periodic
+/// timer fallback (`midir::MidiOutput::ports()` directly, no coremidi access)
+/// still wraps names with `stable_id: None`, same as loopback ports. Either
+/// way `matches()` is the single shared matching function — no more re-
+/// wrapping a bare name into a `stable_id: None` descriptor here.
 fn handle_port_scan(
-    ports_now: &[String],
-    known_ports: &mut Vec<String>,
+    ports_now: &[MidiTargetDescriptor],
+    known_ports: &mut Vec<MidiTargetDescriptor>,
     targets: &mut Vec<Target>,
     pass_tx: &crossbeam_channel::Sender<Vec<u8>>,
     pass_drop_count: &Arc<AtomicU32>,
@@ -939,10 +945,14 @@ fn handle_port_scan(
     // Registered loopback ports are invisible to midir's hardware port
     // enumeration (the source of `ports_now`), so union them in here — a
     // connected loopback port must never be reported as "disappeared" by
-    // the presence check below.
+    // the presence check below. Loopback registry is name-keyed only, so
+    // these always carry `stable_id: None` (per design doc).
     for name in midi_loopback::registered_names() {
-        if !known_ports.contains(&name) {
-            known_ports.push(name);
+        if !known_ports.iter().any(|d| d.name == name) {
+            known_ports.push(MidiTargetDescriptor {
+                name,
+                stable_id: None,
+            });
         }
     }
 
@@ -952,16 +962,17 @@ fn handle_port_scan(
     // zero behavior change ("no surprise automation", CLAUDE.md).
     if worker.auto_connect.load(Ordering::Relaxed) && targets.is_empty() && !known_ports.is_empty()
     {
+        // Clone the full live descriptor (not just its name) so an
+        // auto-picked macOS hardware port keeps its `stable_id` from the
+        // start, instead of being re-wrapped with `stable_id: None`.
         let picked = known_ports[0].clone();
         nice_log!(
             "[EtherTap] handle_port_scan: auto_connect ON, no target selected — \
-                    auto-picking '{picked}'"
+                    auto-picking '{}'",
+            picked.name
         );
-        *worker.midi_out_device.lock() = Some(picked.clone());
-        targets.push(Target::new(MidiTargetDescriptor {
-            name: picked,
-            stable_id: None,
-        }));
+        *worker.midi_out_device.lock() = Some(picked.name.clone());
+        targets.push(Target::new(picked));
     }
 
     let primary_idx = passthrough_primary_idx(targets);
@@ -981,9 +992,15 @@ fn handle_port_scan(
 /// `handle_port_scan`. Each target owns its own `Backoff` — a target that's
 /// cooling down after a failed attempt is simply skipped this pass; it never
 /// blocks the scan of any other target in the list.
+///
+/// `known_ports` entries carry a real `stable_id` when sourced from the
+/// macOS watcher path (Checkpoint 7) — the presence check below matches
+/// directly against them via [`midi_watcher::matches`], so a saved target
+/// with a `stable_id` genuinely survives an OS rename here, not just in
+/// `matches()` unit tests.
 fn scan_one_target(
     target: &mut Target,
-    known_ports: &[String],
+    known_ports: &[MidiTargetDescriptor],
     is_primary: bool,
     pass_tx: &crossbeam_channel::Sender<Vec<u8>>,
     pass_drop_count: &Arc<AtomicU32>,
@@ -1008,15 +1025,9 @@ fn scan_one_target(
         return;
     }
 
-    let present = known_ports.iter().any(|p| {
-        midi_watcher::matches(
-            &target.descriptor,
-            &MidiTargetDescriptor {
-                name: p.clone(),
-                stable_id: None,
-            },
-        )
-    });
+    let present = known_ports
+        .iter()
+        .any(|p| midi_watcher::matches(&target.descriptor, p));
     nice_trace!(
         "[EtherTap] scan_one_target: target={:?}, present={}, connected={}",
         target.descriptor,
@@ -1357,12 +1368,12 @@ mod tests {
     #[test]
     fn handle_port_scan_auto_connect_on_picks_first_device_when_none_selected() {
         let worker = make_test_worker(true);
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         let mut targets: Vec<Target> = Vec::new();
         let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
-            &["Fake Device 1".to_string(), "Fake Device 2".to_string()],
+            &[descriptor("Fake Device 1"), descriptor("Fake Device 2")],
             &mut known_ports,
             &mut targets,
             &pass_tx,
@@ -1386,17 +1397,47 @@ mod tests {
         );
     }
 
+    /// Checkpoint 7: auto-pick must clone the FULL live descriptor (name +
+    /// `stable_id`), not re-wrap just the name into a `stable_id: None`
+    /// target — otherwise an auto-picked macOS hardware port would lose its
+    /// stable_id from the moment it's first selected.
+    #[test]
+    fn handle_port_scan_auto_connect_preserves_stable_id_of_picked_device() {
+        let worker = make_test_worker(true);
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
+        let mut targets: Vec<Target> = Vec::new();
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+
+        handle_port_scan(
+            &[MidiTargetDescriptor {
+                name: "Fake Device With Id".to_string(),
+                stable_id: Some(99),
+            }],
+            &mut known_ports,
+            &mut targets,
+            &pass_tx,
+            &pass_drop_count,
+            &worker,
+        );
+
+        assert_eq!(
+            targets[0].descriptor.stable_id,
+            Some(99),
+            "auto-pick must carry the live descriptor's stable_id through, not discard it"
+        );
+    }
+
     /// OFF (default) → zero behavior change: no auto-pick, target list stays
     /// empty, connection remains fully manual.
     #[test]
     fn handle_port_scan_auto_connect_off_is_a_no_op() {
         let worker = make_test_worker(false);
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         let mut targets: Vec<Target> = Vec::new();
         let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
-            &["Fake Device 1".to_string(), "Fake Device 2".to_string()],
+            &[descriptor("Fake Device 1"), descriptor("Fake Device 2")],
             &mut known_ports,
             &mut targets,
             &pass_tx,
@@ -1460,7 +1501,7 @@ mod tests {
             .expect("register should succeed");
 
         let worker = make_test_worker(false);
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         let mut target = Target::new(descriptor(&name));
         target.phys_out = try_connect_out(&name);
         assert!(
@@ -1545,7 +1586,7 @@ mod tests {
             .expect("register loopback for connect test");
 
         let worker = make_test_worker(false);
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         let mut targets = vec![Target::new(descriptor(&name))]; // not yet connected
         let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
@@ -1581,7 +1622,7 @@ mod tests {
     #[test]
     fn handle_port_scan_skips_when_backoff_cooling_down() {
         let worker = make_test_worker(false);
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         let mut target = Target::new(descriptor("FakeDevice"));
         target.backoff = crate::reconnect::Backoff::new(100, 10000);
         target.backoff.record_failure(); // puts it in cooling-down state
@@ -1591,7 +1632,7 @@ mod tests {
         let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
-            &["FakeDevice".to_string()],
+            &[descriptor("FakeDevice")],
             &mut known_ports,
             &mut targets,
             &pass_tx,
@@ -1620,7 +1661,7 @@ mod tests {
             .expect("register loopback for independent-backoff test");
 
         let worker = make_test_worker(false);
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
 
         let mut cooling = Target::new(descriptor("FakeDevice Cooling"));
         cooling.backoff = crate::reconnect::Backoff::new(100, 10000);
@@ -1664,7 +1705,7 @@ mod tests {
             .expect("register loopback for disappear test");
 
         let worker = make_test_worker(false);
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         // Connect to the loopback port so phys_out is Some.
         let mut target = Target::new(descriptor(&name));
         target.phys_out = try_connect_out(&name);
@@ -1714,7 +1755,7 @@ mod tests {
             .bridge_connecting
             .store(true, std::sync::atomic::Ordering::Release);
 
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         let mut target = Target::new(descriptor(&name));
         target.phys_out = try_connect_out(&name);
         assert!(target.phys_out.is_some());
@@ -1752,12 +1793,12 @@ mod tests {
             .bridge_connecting
             .store(true, std::sync::atomic::Ordering::Release);
 
-        let mut known_ports: Vec<String> = Vec::new();
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
         let mut targets: Vec<Target> = Vec::new();
         let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
 
         handle_port_scan(
-            &["SomeDevice".to_string()],
+            &[descriptor("SomeDevice")],
             &mut known_ports,
             &mut targets,
             &pass_tx,
@@ -1896,7 +1937,7 @@ mod tests {
         // in `handle_port_scan` — so pass the name explicitly here.
         scan_one_target(
             &mut target,
-            std::slice::from_ref(&name),
+            &[descriptor(&name)],
             false,
             &pass_tx,
             &pass_drop_count,
@@ -1910,6 +1951,96 @@ mod tests {
             target.phys_in.is_none(),
             "non-primary target must never attach passthrough input (loopback also never does, \
              but the assertion holds regardless: only the primary attempts try_connect_in)"
+        );
+    }
+
+    /// Checkpoint 7 success criterion: `stable_id` must genuinely be
+    /// REACHED through the live `scan_one_target` path, not just exercised
+    /// in `matches()` unit tests with hand-built descriptors. Saved target
+    /// carries its original name + a `stable_id`; the live-scanned port
+    /// reports the SAME `stable_id` under a DIFFERENT (OS-renamed) name — if
+    /// `scan_one_target`'s presence check fell back to name equality (the
+    /// bug this checkpoint fixes), this live port would never match and the
+    /// target would stay disconnected forever.
+    #[test]
+    fn scan_one_target_reconnects_via_stable_id_despite_renamed_live_port() {
+        let name = format!(
+            "EtherTap Test StableId Rename {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _port = midi_loopback::register(&name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register loopback for stable_id-rename test");
+
+        // Saved target: original name + a stable_id (macOS coremidi unique_id
+        // survives OS renames, per the design doc).
+        let mut target = Target::new(MidiTargetDescriptor {
+            name: name.clone(),
+            stable_id: Some(777),
+        });
+
+        // Live scan: same stable_id, but a display name that no longer
+        // matches the saved one at all.
+        let renamed_live_port = MidiTargetDescriptor {
+            name: format!("{name} (renamed)"),
+            stable_id: Some(777),
+        };
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+
+        scan_one_target(
+            &mut target,
+            &[renamed_live_port],
+            false,
+            &pass_tx,
+            &pass_drop_count,
+        );
+
+        assert!(
+            target.phys_out.is_some(),
+            "presence check must match via stable_id even though the live-scanned port's name \
+             differs entirely from the saved target's name — connecting via the target's own \
+             (original) name, which is what's registered in the loopback registry"
+        );
+    }
+
+    /// Risk row from the design doc, exercised through the real
+    /// `scan_one_target` path (not just `matches()` in isolation): two
+    /// identical-model devices swapped (same display name, different
+    /// `stable_id`) must be treated as a DIFFERENT device — no silent
+    /// reconnect to the wrong physical unit (CLAUDE.md "no surprise
+    /// automation").
+    #[test]
+    fn scan_one_target_does_not_connect_on_name_match_with_different_stable_id() {
+        let name = format!(
+            "EtherTap Test StableId Swap {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _port = midi_loopback::register(&name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register loopback for stable_id-swap test");
+
+        let mut target = Target::new(MidiTargetDescriptor {
+            name: name.clone(),
+            stable_id: Some(1),
+        });
+        let swapped_live_port = MidiTargetDescriptor {
+            name: name.clone(),
+            stable_id: Some(2),
+        };
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+
+        scan_one_target(
+            &mut target,
+            &[swapped_live_port],
+            false,
+            &pass_tx,
+            &pass_drop_count,
+        );
+
+        assert!(
+            target.phys_out.is_none(),
+            "identical name but differing stable_id must NOT be treated as present — a swapped \
+             physical device must never be silently adopted under the old descriptor"
         );
     }
 

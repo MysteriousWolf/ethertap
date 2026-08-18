@@ -71,7 +71,7 @@ struct BroadcastPlanner {
     /// Device list from the last broadcast (initial seed excluded — see
     /// `spawn_macos`, which sends the seed itself before the slice loop
     /// starts and primes this via `record_broadcast`).
-    last_sent: Vec<String>,
+    last_sent: Vec<MidiTargetDescriptor>,
     /// `now_ms` at or after which the safety re-poll should run again.
     next_safety_due_ms: u64,
 }
@@ -103,7 +103,18 @@ impl BroadcastPlanner {
     /// Consumes the freshly enumerated `current` device list and decides the
     /// action. Must only be called when `needs_enumeration(now_ms)` was
     /// `true` for the same `now_ms`.
-    fn decide(&mut self, now_ms: u64, current: &[String]) -> TickAction {
+    ///
+    /// Change-detection compares the FULL descriptor (name + `stable_id`),
+    /// not just names — `MidiTargetDescriptor` already derives `PartialEq`,
+    /// so this is mechanical. A `stable_id` appearing/changing on an
+    /// otherwise-same-named port (e.g. CoreMIDI finishing a slower
+    /// `unique_id()` read, or a physical unit swap) is itself new identity
+    /// information consumers need promptly — `matches()`'s stable_id-
+    /// preferring branch is only as good as the freshest broadcast reaching
+    /// it, so suppressing a stable_id-only change as "unchanged" would let a
+    /// stale/incomplete descriptor sit in `last_devices` until the next
+    /// safety poll.
+    fn decide(&mut self, now_ms: u64, current: &[MidiTargetDescriptor]) -> TickAction {
         let was_dirty = self.dirty;
         self.dirty = false;
         if now_ms >= self.next_safety_due_ms {
@@ -125,7 +136,7 @@ impl BroadcastPlanner {
     /// `last_sent` with the initial seed broadcast sent before the slice
     /// loop starts.
     #[cfg(target_os = "macos")]
-    fn record_broadcast(&mut self, list: Vec<String>) {
+    fn record_broadcast(&mut self, list: Vec<MidiTargetDescriptor>) {
         self.last_sent = list;
     }
 }
@@ -178,13 +189,17 @@ pub fn matches(target: &MidiTargetDescriptor, live: &MidiTargetDescriptor) -> bo
 
 /// Channels for MIDI device list updates.
 ///
-/// Both receivers get the same `Vec<String>` whenever the available MIDI
-/// output ports change (device plugged / unplugged).
+/// Both receivers get the same `Vec<MidiTargetDescriptor>` whenever the
+/// available MIDI output ports change (device plugged / unplugged) — on
+/// macOS hardware destinations this carries a real `stable_id`, populated by
+/// `enumerate_target_descriptors()` rather than the old name-only
+/// projection, so every consumer's live-scan side can genuinely take
+/// `matches()`'s stable_id-preferring branch (Checkpoint 7).
 pub struct MidiWatcherChannels {
     /// For the GUI editor — replaces 2 s editor polling.
-    pub editor_rx: Receiver<Vec<String>>,
+    pub editor_rx: Receiver<Vec<MidiTargetDescriptor>>,
     /// For the MIDI clock worker — triggers immediate reconnection attempts.
-    pub worker_rx: Receiver<Vec<String>>,
+    pub worker_rx: Receiver<Vec<MidiTargetDescriptor>>,
     /// Set to `true` to request the polling thread to exit on next tick.
     /// macOS uses CFRunLoop and cannot be interrupted; the OS cleans it up on
     /// process exit.
@@ -208,15 +223,15 @@ pub struct MidiWatcherChannels {
     /// rebuilt from scratch every time the host reopens the plugin window)
     /// needs a synchronous way to read the current list instead of racing a
     /// channel that may never fire again.
-    pub last_devices: Arc<Mutex<Vec<String>>>,
+    pub last_devices: Arc<Mutex<Vec<MidiTargetDescriptor>>>,
 }
 
 /// Spawns a background device watcher and returns two receivers (editor +
-/// worker) that each receive updated device-name lists when the MIDI port
-/// topology changes.
+/// worker) that each receive updated device-descriptor lists when the MIDI
+/// port topology changes.
 pub fn spawn() -> MidiWatcherChannels {
-    let (ed_tx, ed_rx) = bounded::<Vec<String>>(16);
-    let (wk_tx, wk_rx) = bounded::<Vec<String>>(16);
+    let (ed_tx, ed_rx) = bounded::<Vec<MidiTargetDescriptor>>(16);
+    let (wk_tx, wk_rx) = bounded::<Vec<MidiTargetDescriptor>>(16);
     let shutdown = Arc::new(AtomicBool::new(false));
     let last_update_ts = Arc::new(AtomicU64::new(0));
     let has_update = Arc::new(AtomicBool::new(false));
@@ -271,26 +286,13 @@ fn enumerate_target_descriptors() -> Vec<MidiTargetDescriptor> {
         .collect()
 }
 
-/// Enumerate CoreMIDI output destinations and return display names, filtering
-/// out the EtherTap virtual clock port. Existing `Vec<String>`-typed callers
-/// (the watcher's editor/worker broadcast channels) are unaffected by
-/// `enumerate_target_descriptors`'s richer identity — this stays a thin
-/// name-projection over it.
-#[cfg(target_os = "macos")]
-fn enumerate_devices() -> Vec<String> {
-    enumerate_target_descriptors()
-        .into_iter()
-        .map(|t| t.name)
-        .collect()
-}
-
 #[cfg(target_os = "macos")]
 fn spawn_macos(
-    ed_tx: Sender<Vec<String>>,
-    wk_tx: Sender<Vec<String>>,
+    ed_tx: Sender<Vec<MidiTargetDescriptor>>,
+    wk_tx: Sender<Vec<MidiTargetDescriptor>>,
     last_update_ts: Arc<AtomicU64>,
     has_update: Arc<AtomicBool>,
-    last_devices: Arc<Mutex<Vec<String>>>,
+    last_devices: Arc<Mutex<Vec<MidiTargetDescriptor>>>,
 ) {
     if let Err(e) = std::thread::Builder::new()
         .name("ethertap-midi-watch".into())
@@ -330,7 +332,7 @@ fn spawn_macos(
             // already-connected devices, so we must seed the channel once
             // before entering the slice loop. Without this the editor never
             // discovers existing MIDI ports.
-            let initial_devices = enumerate_devices();
+            let initial_devices = enumerate_target_descriptors();
             // Stamp before sending — a receiver that observes the broadcast
             // must also observe the timestamp; the channel send/recv pair is
             // what publishes these Relaxed stores.
@@ -373,7 +375,7 @@ fn spawn_macos(
                     continue;
                 }
 
-                let devices = enumerate_devices();
+                let devices = enumerate_target_descriptors();
                 if planner.decide(now, &devices) == TickAction::Rebroadcast {
                     // Stamp before sending — see the initial-seed broadcast
                     // above for why.
@@ -425,14 +427,28 @@ fn scan_ports() -> Vec<String> {
     }
 }
 
+/// Wraps bare `midir`-scanned port names into descriptors. Non-macOS has no
+/// coremidi access, so `stable_id` is always `None` here — a fallback to
+/// name-only matching, not a bug (see `MidiTargetDescriptor`'s doc).
+#[cfg(not(target_os = "macos"))]
+fn to_descriptors(names: Vec<String>) -> Vec<MidiTargetDescriptor> {
+    names
+        .into_iter()
+        .map(|name| MidiTargetDescriptor {
+            name,
+            stable_id: None,
+        })
+        .collect()
+}
+
 #[cfg(not(target_os = "macos"))]
 fn spawn_polling(
-    ed_tx: Sender<Vec<String>>,
-    wk_tx: Sender<Vec<String>>,
+    ed_tx: Sender<Vec<MidiTargetDescriptor>>,
+    wk_tx: Sender<Vec<MidiTargetDescriptor>>,
     shutdown: Arc<AtomicBool>,
     last_update_ts: Arc<AtomicU64>,
     has_update: Arc<AtomicBool>,
-    last_devices: Arc<Mutex<Vec<String>>>,
+    last_devices: Arc<Mutex<Vec<MidiTargetDescriptor>>>,
 ) {
     if let Err(e) = std::thread::Builder::new()
         .name("ethertap-midi-watch".into())
@@ -441,7 +457,7 @@ fn spawn_polling(
             // Without this the MIDI clock worker starts with an empty port list
             // and the first connection attempt cannot succeed until the first
             // timer tick (POLL_INTERVAL_SECS seconds later).
-            let initial = scan_ports();
+            let initial = to_descriptors(scan_ports());
             // Stamp before sending: a receiver that observes the broadcast
             // must also observe the timestamp. The channel send/recv pair is
             // what publishes these Relaxed stores.
@@ -457,7 +473,7 @@ fn spawn_polling(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let devices = scan_ports();
+                let devices = to_descriptors(scan_ports());
                 last_update_ts.store(crate::network::now_ms(), Ordering::Relaxed);
                 has_update.store(true, Ordering::Relaxed);
                 *last_devices.lock() = devices.clone();
@@ -546,8 +562,8 @@ mod tests {
         );
     }
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn names(list: &[&str]) -> Vec<MidiTargetDescriptor> {
+        list.iter().map(|s| descriptor(s, None)).collect()
     }
 
     /// A notification observed anywhere within a slice must produce
@@ -596,6 +612,24 @@ mod tests {
             planner.decide(next_due, &names(&["A", "B"])),
             TickAction::SkipUnchanged,
             "safety poll must not rebroadcast an unchanged list"
+        );
+    }
+
+    /// Change-detection judgment call (Checkpoint 7): comparing the FULL
+    /// descriptor, not just names, means a `stable_id` change on an
+    /// otherwise-unchanged name list must still count as "changed" and
+    /// trigger a rebroadcast — a name-only comparison would silently swallow
+    /// exactly the kind of identity update `matches()`'s stable_id-preferring
+    /// branch depends on seeing promptly.
+    #[test]
+    fn decide_rebroadcasts_on_stable_id_change_with_unchanged_name() {
+        let mut planner = BroadcastPlanner::new(0);
+        planner.decide(0, &[descriptor("A", None)]); // prime last_sent
+
+        assert_eq!(
+            planner.decide(SAFETY_POLL_MS, &[descriptor("A", Some(42))]),
+            TickAction::Rebroadcast,
+            "a stable_id appearing on an otherwise-same-named port must count as a change"
         );
     }
 
