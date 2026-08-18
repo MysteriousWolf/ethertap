@@ -1343,9 +1343,9 @@ mod tests {
         assert_eq!(status[2].state, TargetLiveState::Absent);
     }
 
-    /// `TargetStatus` must derive `PartialEq` where callers compare it — this
-    /// test doubles as the derive check via `assert_eq!` above; here we
-    /// additionally confirm an empty target list clears any stale status.
+    /// `update_display_status` must clear any stale rows left over from a
+    /// previous pass when the new target list is empty, rather than leaving
+    /// them stranded.
     #[test]
     fn update_display_status_clears_stale_status_for_empty_target_list() {
         let worker = make_test_worker(false);
@@ -1599,6 +1599,26 @@ mod tests {
         let history: Vec<MidiTargetDescriptor> =
             serde_json::from_str(&device_history.lock()).unwrap();
         assert_eq!(history, vec![descriptor("Mixer")]);
+    }
+
+    /// Spec Risk row (mirrors `midi_out_targets_malformed_json_falls_back_to_empty_list_not_panic`
+    /// in `src/lib.rs`): malformed/corrupted persisted `device_history` JSON
+    /// (e.g. a downgrade to an older build, or a hand-edited preset) must
+    /// fail open to an empty prior history, never panic — same posture as
+    /// `record_seen_devices`'s own `unwrap_or_default()` fallback.
+    #[test]
+    fn record_seen_devices_malformed_history_falls_back_to_empty_list_not_panic() {
+        let device_history = parking_lot::Mutex::new("{not valid json at all".to_string());
+
+        record_seen_devices(&[descriptor("Mixer")], &device_history);
+
+        let history: Vec<MidiTargetDescriptor> =
+            serde_json::from_str(&device_history.lock()).unwrap();
+        assert_eq!(
+            history,
+            vec![descriptor("Mixer")],
+            "malformed prior history must fail open (empty) rather than panic or retain garbage"
+        );
     }
 
     #[test]

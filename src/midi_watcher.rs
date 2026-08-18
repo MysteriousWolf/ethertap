@@ -172,12 +172,10 @@ pub struct MidiTargetDescriptor {
 /// devices, never silently matched on name alone (CLAUDE.md: "no surprise
 /// automation").
 ///
-/// Not yet wired into any call site — `handle_port_scan`'s presence check
-/// (`src/midi_clock.rs`) still matches on raw `String` names today. That
-/// rewiring is Checkpoint 3's multi-target worker fan-out (see
-/// `docs/spec/multi-output-midi-clock.md`), out of scope here. `allow(dead_code)`
-/// until then, exercised directly by this module's unit tests in the meantime.
-#[allow(dead_code)]
+/// Load-bearing: called from `src/midi_clock.rs`'s presence-check and
+/// connect logic (`handle_port_scan`, `scan_one_target`, and the target
+/// lookup ahead of a connect attempt) wherever a saved target descriptor
+/// needs to be checked against a live-scanned port.
 pub fn matches(target: &MidiTargetDescriptor, live: &MidiTargetDescriptor) -> bool {
     match (target.stable_id, live.stable_id) {
         (Some(a), Some(b)) => a == b,
