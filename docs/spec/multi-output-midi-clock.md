@@ -42,6 +42,7 @@ Checked the actual pinned dependency tree, not a generic/unrelated iced checkout
 - [ ] Every row in the target list (not just the display-primary row) reflects its own real connected/connecting/absent status (Checkpoint 6).
 - [ ] `matches()`'s `stable_id`-preferring branch is genuinely reachable in the live port-scan path against real macOS hardware, not just in unit tests with hand-built descriptors (Checkpoint 7).
 - [ ] The "Recently used" section of the add-device UI shows devices with real history, not permanently empty (Checkpoint 8).
+- [ ] A target identified via `stable_id` under a changed live name actually reconnects, not just gets detected as present (Checkpoint 9).
 
 ## Approaches
 
@@ -68,6 +69,8 @@ Approach B (single ordered `Vec` carrying descriptor + connection state + per-ta
 | 6 | Per-target connection status plumbing: worker→editor write-through (e.g. `Arc<Mutex<Vec<TargetStatus>>>`, mirroring `last_device`/`last_slot_types`) so every row in the target list reflects its own real connected/connecting/absent state, not just the display-primary row. Replaces the `bridge_connected`/`bridge_connecting`-only approximation `classify_target_row_state` currently falls back to for non-primary rows | `src/midi_clock.rs`, `src/lib.rs`, `src/editor.rs` | atomic-builder | 3 | SC: every target row (not just primary) reflects real live status |
 | 7 | Device-identity enrichment end-to-end: widen `MidiWatcherChannels`'s broadcast from `Vec<String>` to `Vec<MidiTargetDescriptor>`, populating `stable_id` via `enumerate_target_descriptors()` (exists since Checkpoint 1, currently only used internally); update every consumer (worker's `handle_port_scan`/`scan_one_target`, editor's device-list rendering) to carry `stable_id` through instead of re-wrapping a bare name into a `stable_id: None` descriptor. Makes Checkpoint 1's `matches()` stable_id-preferring branch actually reachable against live hardware | `src/midi_watcher.rs`, `src/midi_clock.rs`, `src/editor.rs` | atomic-builder | 3 | SC: a live-scanned macOS hardware port's descriptor carries `stable_id: Some(...)`, `matches()` genuinely prefers it over name in the live path (not just in unit tests with hand-built descriptors) |
 | 8 | Device-history persistence: a small persisted list of every device name ever seen (live-scanned or added as a target), deduped via `matches()`-equivalent identity, capped at a reasonable count (implementer's call, ~20 is a reasonable default), written from the watcher/worker, read by `classify_available_devices`'s `history` param (currently always `&[]`). Unblocks the "Recently used" section of the target-add UI, which has rendered permanently empty since Checkpoint 4a | `src/params.rs`, `src/midi_watcher.rs` or `src/midi_clock.rs` (implementer's call where the write happens), `src/editor.rs` (wire the real history into the existing call site) | atomic-builder | 3 | SC: a device that was once live-scanned or once targeted, then removed/disappeared, shows up in "Recently used" |
+| 9 | Connect-by-live-name on rename: once `scan_one_target`'s presence check identifies a live port via `matches()`'s `stable_id` branch (i.e. the live-scanned name differs from the saved descriptor's name), connect using the live-scanned *current* name rather than the stale saved name, and write the updated name back to the persisted `midi_out_targets` field so future restarts don't need to re-discover the rename | `src/midi_clock.rs` (`scan_one_target`, connect logic) | atomic-builder | 1 | SC: a target identified via stable_id under a changed live name actually connects (not just gets detected as present) |
+| 10 | Polish pass: fix 3 minor nits surfaced by Checkpoint 6-8's reviews — stale test comment claiming a `PartialEq` derive `TargetStatus` doesn't have (`src/midi_clock.rs`); stale `matches()` doc comment claiming it's "not yet wired into any call site" (`src/midi_watcher.rs`, false since Checkpoint 3); missing malformed-JSON fail-open test for `midi_out_history` (`src/midi_clock.rs`/`src/editor.rs`, asymmetric with `midi_out_targets`'s existing coverage) | `src/midi_clock.rs`, `src/midi_watcher.rs`, `src/editor.rs` | atomic-builder | 3 | SC: comments accurate, malformed-JSON fail-open path for `midi_out_history` has a dedicated test |
 
 Suggested build order: 1 → 2 → 3 → 4a → 4b → 5 (identity and persistence are load-bearing for the worker checkpoint; editor skeleton replaces the old picker before wiring actions; CLAUDE.md documents whatever channel shape Checkpoint 3/4b actually land on).
 
@@ -82,6 +85,14 @@ Suggested build order: 1 → 2 → 3 → 4a → 4b → 5 (identity and persisten
 | `midi-out-targets` JSON field grows unboundedly if malformed/corrupted state is loaded (e.g. from a downgrade to an older EtherTap version after upgrading, or a hand-edited preset) | Low | Deserialize failure should fall back to an empty target list (fail open, not panic) — same posture as any other persisted-field parse in this codebase |
 
 ## Change log
+
+### 2026-08-18 — Add Checkpoints 9, 10: close remaining follow-ups from Checkpoints 6-8's reviews
+
+**What changed:** Added Checkpoint 9 (connect-by-live-name on rename — F-5, a real functional gap) and Checkpoint 10 (batched polish pass — F-4, F-6, F-7, all minor nits). Added 1 corresponding `## Success criteria` bullet for Checkpoint 9 (Checkpoint 10 is covered by its own row's `Verifies` column, no new top-level criterion needed for cosmetic fixes).
+
+**Why:** Checkpoints 6-8's reviews surfaced 4 more findings after F-1/F-2/F-3 closed. Surfaced to the user at Phase 3 finalization; user chose "fix now" for F-5 and "fix now, batched" for F-4/F-6/F-7 rather than defer/issue/drop.
+
+**Superseded:** none — additive.
 
 ### 2026-08-18 — Add Checkpoints 6, 7, 8: close the three follow-ups surfaced during implementation
 
