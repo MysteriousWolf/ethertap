@@ -194,6 +194,12 @@ pub struct MidiClockWorker {
     /// hardware-only.
     bridge_connected: Arc<AtomicBool>,
     bridge_connecting: Arc<AtomicBool>,
+    /// Per-target connection status write-through (Checkpoint 6) — every
+    /// entry in the ordered target list, not just index 0. Mirrors
+    /// `last_device`/`last_slot_types`'s worker-thread-only-mutation,
+    /// short-lived-lock-scope pattern (CLAUDE.md's Inter-Thread
+    /// Communication table). Never touched by `process()`.
+    target_status: Arc<parking_lot::Mutex<Vec<TargetStatus>>>,
     /// Shared timing statistics — written by this worker, read by the editor.
     pub clock_stats: Arc<AtomicClockStats>,
     /// Pulses per quarter note — used to gate stats updates at beat boundaries.
@@ -216,6 +222,7 @@ impl MidiClockWorker {
         initial_targets: Vec<MidiTargetDescriptor>,
         bridge_connected: Arc<AtomicBool>,
         bridge_connecting: Arc<AtomicBool>,
+        target_status: Arc<parking_lot::Mutex<Vec<TargetStatus>>>,
         clock_stats: Arc<AtomicClockStats>,
         midi_ppq: u8,
         midi_out_device: Arc<parking_lot::Mutex<Option<String>>>,
@@ -230,6 +237,7 @@ impl MidiClockWorker {
             initial_targets,
             bridge_connected,
             bridge_connecting,
+            target_status,
             clock_stats,
             midi_ppq,
             midi_out_device,
@@ -305,6 +313,33 @@ struct Target {
     /// job); the field and its enforcement in `scan_one_target`/the `Tick`
     /// fan-out are wired in now so 4b only has to add a caller.
     suppressed: bool,
+}
+
+/// Per-target live connection state — the worker→editor write-through
+/// counterpart of `TargetRowState` in `src/editor.rs` (design doc's states
+/// a/b/c). Distinct from `TargetRowState` because that type lives in the
+/// editor crate module and carries UI-only semantics; this one is the plain
+/// data the worker publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetLiveState {
+    /// (a) `phys_out` open.
+    Connected,
+    /// (b) a connection attempt is in flight.
+    Connecting,
+    /// (c) neither of the above — absent from the live port scan, cooling
+    /// down after a failed attempt, or session-suppressed.
+    Absent,
+}
+
+/// One entry of the worker→editor per-target status write-through (Checkpoint
+/// 6). Carries the descriptor alongside the state so the editor can key by
+/// descriptor-match (`midi_watcher::matches`) rather than by index — see
+/// `Plugin::midi_target_status`'s field doc in `src/lib.rs` for why index
+/// alignment was rejected.
+#[derive(Debug, Clone)]
+pub struct TargetStatus {
+    pub descriptor: MidiTargetDescriptor,
+    pub state: TargetLiveState,
 }
 
 impl Target {
@@ -467,6 +502,14 @@ fn fan_out_tick(targets: &mut [Target], bytes: &[u8]) {
 /// whether that entry is hardware or loopback. This is a different notion of
 /// "primary" than `passthrough_primary_idx` above (which is hardware-only);
 /// see the field doc on `MidiClockWorker::bridge_connected`.
+///
+/// Also refreshes `worker.target_status` (Checkpoint 6) — every entry in
+/// `targets`, not just index 0 — so the editor's per-row rendering reflects
+/// real live state instead of falling back to "absent" for non-primary rows.
+/// Called from every place `targets`' connection state can change (tick
+/// fan-out, list replace, disconnect, port scan) — same call sites that
+/// already refresh `bridge_connected`/`bridge_connecting`, so the two never
+/// drift out of sync.
 fn update_display_status(targets: &[Target], worker: &MidiClockWorker) {
     match targets.first() {
         Some(t) => {
@@ -482,6 +525,21 @@ fn update_display_status(targets: &[Target], worker: &MidiClockWorker) {
             worker.bridge_connecting.store(false, Ordering::Release);
         }
     }
+
+    let statuses: Vec<TargetStatus> = targets
+        .iter()
+        .map(|t| TargetStatus {
+            descriptor: t.descriptor.clone(),
+            state: if t.phys_out.is_some() {
+                TargetLiveState::Connected
+            } else if t.connecting {
+                TargetLiveState::Connecting
+            } else {
+                TargetLiveState::Absent
+            },
+        })
+        .collect();
+    *worker.target_status.lock() = statuses;
 }
 
 // ─── macOS real-time thread priority ─────────────────────────────────────────
@@ -1111,6 +1169,7 @@ mod tests {
             Vec::new(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(parking_lot::Mutex::new(Vec::new())),
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
@@ -1131,6 +1190,61 @@ mod tests {
     ) {
         let (pass_tx, pass_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
         (pass_tx, Arc::new(AtomicU32::new(0)), pass_rx)
+    }
+
+    /// Checkpoint 6: `update_display_status` must publish a `TargetStatus`
+    /// for EVERY entry in `targets`, not just index 0 — the whole point of
+    /// this checkpoint is that non-primary rows stop falling back to
+    /// "absent" by construction and instead reflect their own real state.
+    #[test]
+    fn update_display_status_publishes_status_for_every_target_not_just_primary() {
+        let worker = make_test_worker(false);
+        let (loop_tx, _loop_rx) = crossbeam_channel::bounded::<Vec<u8>>(4);
+
+        let mut connected = Target::new(descriptor("Target A"));
+        connected.phys_out = Some(PhysOutput::Loopback(loop_tx));
+
+        let mut connecting = Target::new(descriptor("Target B"));
+        connecting.connecting = true;
+
+        let absent = Target::new(descriptor("Target C"));
+
+        let targets = vec![connected, connecting, absent];
+        update_display_status(&targets, &worker);
+
+        let status = worker.target_status.lock().clone();
+        assert_eq!(
+            status.len(),
+            3,
+            "one TargetStatus per target, order-preserving"
+        );
+        assert_eq!(status[0].descriptor.name, "Target A");
+        assert_eq!(status[0].state, TargetLiveState::Connected);
+        assert_eq!(
+            status[1].descriptor.name, "Target B",
+            "non-primary (index 1) row must carry its own real descriptor"
+        );
+        assert_eq!(
+            status[1].state,
+            TargetLiveState::Connecting,
+            "non-primary row must reflect its own real connecting state, not fall back to Absent"
+        );
+        assert_eq!(status[2].descriptor.name, "Target C");
+        assert_eq!(status[2].state, TargetLiveState::Absent);
+    }
+
+    /// `TargetStatus` must derive `PartialEq` where callers compare it — this
+    /// test doubles as the derive check via `assert_eq!` above; here we
+    /// additionally confirm an empty target list clears any stale status.
+    #[test]
+    fn update_display_status_clears_stale_status_for_empty_target_list() {
+        let worker = make_test_worker(false);
+        *worker.target_status.lock() = vec![TargetStatus {
+            descriptor: descriptor("Stale"),
+            state: TargetLiveState::Connected,
+        }];
+        update_display_status(&[], &worker);
+        assert!(worker.target_status.lock().is_empty());
     }
 
     /// `Target::suppress()` (Checkpoint 4b's disconnect action) must tear
@@ -1821,6 +1935,7 @@ mod tests {
             vec![descriptor("EtherTap Test NonExistent Port 9999999")],
             bridge_connected.clone(),
             bridge_connecting.clone(),
+            Arc::new(parking_lot::Mutex::new(Vec::new())),
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
@@ -1883,6 +1998,7 @@ mod tests {
             vec![descriptor(&port_name)],
             bridge_connected.clone(),
             bridge_connecting.clone(),
+            Arc::new(parking_lot::Mutex::new(Vec::new())),
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
@@ -1941,6 +2057,7 @@ mod tests {
             vec![descriptor(&port_name)],
             bridge_connected.clone(),
             bridge_connecting.clone(),
+            Arc::new(parking_lot::Mutex::new(Vec::new())),
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),

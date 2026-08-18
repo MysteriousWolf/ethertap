@@ -55,6 +55,7 @@ EtherTap is a **Status-Aware Proxy** with a "Human-in-the-loop" approach:
 | `disconnect_tx` / `disconnect_rx` | editor → worker | `Sender<MidiTargetDescriptor>` / `Receiver<MidiTargetDescriptor>` | bounded(16); session-only disconnect — worker matches via `midi_watcher::matches()` and calls `Target::suppress()`; does not touch `midi_out_targets`, clears on restart or remove+re-add |
 | `midi_out_device_autopick` | worker → editor | `Arc<Mutex<Option<String>>>` | mirrors `last_device`'s pattern; read by `current_out_device_display()` in `src/editor.rs`, preferred over the persisted field's first entry |
 | `midi_bridge_connected` / `midi_bridge_connecting` | worker → editor | `Arc<AtomicBool>` | (`bridge_connected`/`bridge_connecting` inside `MidiClockWorker`) derived from the "display primary" target (index 0 of the ordered list, any type); distinct from the "passthrough primary" (first HARDWARE entry, used for MIDI input bridging via `try_connect_in`), which is `src/midi_clock.rs`-internal only (`passthrough_primary_idx`) |
+| `midi_target_status` | worker → editor | `Arc<Mutex<Vec<TargetStatus>>>` | one entry per live target (`TargetStatus { descriptor, state: Connected/Connecting/Absent }`); editor looks up each row by descriptor-match (`midi_watcher::matches()`), not index — the persisted list and the worker's live list can momentarily disagree in order/length mid-reorder/mid-add, and index alignment would risk showing row N the wrong device's status during that window |
 
 **Never** add a `std::sync::Mutex` or `tokio::sync::Mutex` to the hot path.
 

@@ -335,27 +335,28 @@ enum TargetRowState {
     Absent,
 }
 
-/// Classifies one Targets-section row. Only the display-primary entry
-/// (`is_primary_display`, i.e. list index 0 — matches the worker's
-/// `update_display_status` convention in `src/midi_clock.rs`) has live
-/// per-target status available today via `bridge_connected`/
-/// `bridge_connecting`; every other row falls back to `Absent` until richer
-/// per-target status plumbing exists.
+/// Classifies one Targets-section row from the worker's real per-target
+/// status (Checkpoint 6), replacing the old `is_primary_display`-only
+/// approximation. Looks up `descriptor` in `status` via
+/// [`crate::midi_watcher::matches`] (descriptor-match, not index) — see
+/// `EtherTap::midi_target_status`'s field doc in `src/lib.rs` for why index
+/// alignment was rejected. No match (row not yet reported by the worker,
+/// e.g. an add not yet processed) falls back to `Absent`, the same state a
+/// genuinely-absent target reports — indistinguishable to the user, and
+/// correct either way ("not yet known to be connected").
 fn classify_target_row_state(
-    is_primary_display: bool,
-    bridge_connected: bool,
-    bridge_connecting: bool,
+    descriptor: &crate::midi_watcher::MidiTargetDescriptor,
+    status: &[crate::midi_clock::TargetStatus],
 ) -> TargetRowState {
-    if !is_primary_display {
-        return TargetRowState::Absent;
-    }
-    if bridge_connected {
-        TargetRowState::Connected
-    } else if bridge_connecting {
-        TargetRowState::Connecting
-    } else {
-        TargetRowState::Absent
-    }
+    status
+        .iter()
+        .find(|s| crate::midi_watcher::matches(&s.descriptor, descriptor))
+        .map(|s| match s.state {
+            crate::midi_clock::TargetLiveState::Connected => TargetRowState::Connected,
+            crate::midi_clock::TargetLiveState::Connecting => TargetRowState::Connecting,
+            crate::midi_clock::TargetLiveState::Absent => TargetRowState::Absent,
+        })
+        .unwrap_or(TargetRowState::Absent)
 }
 
 /// The passthrough-primary target's name: the first entry in list order that
@@ -935,6 +936,10 @@ pub struct EditorData {
     pub midi_bridge_connected: Arc<AtomicBool>,
     /// True while the worker is attempting to reconnect to the selected MIDI output.
     pub midi_bridge_connecting: Arc<AtomicBool>,
+    /// Per-target connection status write-through (Checkpoint 6) — see
+    /// `EtherTap::midi_target_status`'s field doc in `src/lib.rs` for the
+    /// descriptor-match-vs-index-alignment reasoning.
+    pub midi_target_status: Arc<parking_lot::Mutex<Vec<crate::midi_clock::TargetStatus>>>,
     /// Rolling timing statistics from the MIDI clock worker.
     pub midi_clock_stats: Arc<crate::midi_clock::AtomicClockStats>,
     /// Cumulative count of MIDI clock messages dropped on the audio thread.
@@ -1050,6 +1055,7 @@ pub(crate) fn create_editor(plugin: &crate::EtherTap) -> Option<Box<dyn Editor>>
         midi_out_device_autopick: plugin.midi_out_device_autopick.clone(),
         midi_bridge_connected: plugin.midi_bridge_connected.clone(),
         midi_bridge_connecting: plugin.midi_bridge_connecting.clone(),
+        midi_target_status: plugin.midi_target_status.clone(),
         midi_clock_stats: plugin.midi_clock_stats.clone(),
         midi_clock_drop_count: plugin.midi_clock_drop_count.clone(),
         standalone_bpm: plugin.standalone_bpm.clone(),
@@ -1591,8 +1597,7 @@ impl EtherTapEditor {
                 serde_json::from_str(&data.params.midi_out_targets.lock()).unwrap_or_default();
             let loopback_names = midi_loopback::registered_names();
             let primary_name = passthrough_primary_name(&targets, &loopback_names);
-            let bridge_conn = data.midi_bridge_connected.load(Ordering::Acquire);
-            let bridge_connecting = data.midi_bridge_connecting.load(Ordering::Acquire);
+            let target_status = data.midi_target_status.lock().clone();
 
             let mut modal_col = Column::new()
                 .push(
@@ -1623,15 +1628,11 @@ impl EtherTapEditor {
             } else {
                 let last_index = targets.len() - 1;
                 for (i, target) in targets.iter().enumerate() {
-                    // Only the display-primary entry (index 0) has live
-                    // per-target status today (`bridge_connected`/
-                    // `bridge_connecting`, derived from `targets[0]` by the
-                    // worker — see `update_display_status` in
-                    // `src/midi_clock.rs`). Rows beyond index 0 render as
-                    // state (c) "absent" — a documented simplification until
-                    // per-target status plumbing exists (see BRIEF's
-                    // judgment-call notes for this checkpoint).
-                    let state = classify_target_row_state(i == 0, bridge_conn, bridge_connecting);
+                    // Real per-target status (Checkpoint 6) — every row
+                    // reflects its own live connected/connecting/absent
+                    // state via descriptor-match against `midi_target_status`,
+                    // not just index 0.
+                    let state = classify_target_row_state(target, &target_status);
                     let (icon, icon_color) = match state {
                         TargetRowState::Connected => (icon::LINK, PALETTE.ok),
                         TargetRowState::Connecting => (icon::LINK, PALETTE.warn),
@@ -3150,40 +3151,91 @@ mod tests {
         assert_eq!(current_out_device_display(&autopick, "[]"), None);
     }
 
-    // ── classify_target_row_state (Checkpoint 4a) ──────────────────────────
+    // ── classify_target_row_state (Checkpoint 6) ────────────────────────────
+
+    fn status(
+        name: &str,
+        state: crate::midi_clock::TargetLiveState,
+    ) -> crate::midi_clock::TargetStatus {
+        crate::midi_clock::TargetStatus {
+            descriptor: crate::midi_watcher::MidiTargetDescriptor {
+                name: name.to_string(),
+                stable_id: None,
+            },
+            state,
+        }
+    }
 
     #[test]
-    fn classify_target_row_state_primary_connected() {
+    fn classify_target_row_state_connected() {
+        let target = desc("Target A");
+        let statuses = vec![status(
+            "Target A",
+            crate::midi_clock::TargetLiveState::Connected,
+        )];
         assert_eq!(
-            classify_target_row_state(true, true, false),
+            classify_target_row_state(&target, &statuses),
             TargetRowState::Connected
         );
     }
 
     #[test]
-    fn classify_target_row_state_primary_connecting() {
+    fn classify_target_row_state_connecting() {
+        let target = desc("Target A");
+        let statuses = vec![status(
+            "Target A",
+            crate::midi_clock::TargetLiveState::Connecting,
+        )];
         assert_eq!(
-            classify_target_row_state(true, false, true),
+            classify_target_row_state(&target, &statuses),
             TargetRowState::Connecting
         );
     }
 
     #[test]
-    fn classify_target_row_state_primary_absent() {
+    fn classify_target_row_state_absent() {
+        let target = desc("Target A");
+        let statuses = vec![status(
+            "Target A",
+            crate::midi_clock::TargetLiveState::Absent,
+        )];
         assert_eq!(
-            classify_target_row_state(true, false, false),
+            classify_target_row_state(&target, &statuses),
             TargetRowState::Absent
         );
     }
 
     #[test]
-    fn classify_target_row_state_non_primary_is_always_absent() {
-        // Documented simplification: no per-target status plumbing exists
-        // yet for rows beyond the display-primary (index 0) — even a "live"
-        // connected/connecting reading must not leak onto a non-primary row.
+    fn classify_target_row_state_no_match_falls_back_to_absent() {
+        // Row not yet reported by the worker (e.g. an add pushed via
+        // device_change_tx but not yet processed) — must degrade to Absent,
+        // not panic or show a stale/wrong state.
+        let target = desc("Target Z");
+        let statuses = vec![status(
+            "Target A",
+            crate::midi_clock::TargetLiveState::Connected,
+        )];
         assert_eq!(
-            classify_target_row_state(false, true, true),
+            classify_target_row_state(&target, &statuses),
             TargetRowState::Absent
+        );
+    }
+
+    #[test]
+    fn classify_target_row_state_non_primary_row_reflects_its_own_real_status() {
+        // Checkpoint 6's core fix: a non-primary (index-1+) row must reflect
+        // its OWN real connected state, not fall back to Absent just because
+        // it isn't index 0 — this is what Checkpoint 4a's now-removed
+        // `is_primary_display` special-case used to get wrong.
+        let non_primary_target = desc("Target B");
+        let statuses = vec![
+            status("Target A", crate::midi_clock::TargetLiveState::Connected),
+            status("Target B", crate::midi_clock::TargetLiveState::Connected),
+        ];
+        assert_eq!(
+            classify_target_row_state(&non_primary_target, &statuses),
+            TargetRowState::Connected,
+            "a non-primary row must show its own real Connected state"
         );
     }
 

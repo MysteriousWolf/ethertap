@@ -100,6 +100,21 @@ pub struct EtherTap {
     midi_bridge_connected: Arc<AtomicBool>,
     /// True while the MIDI worker is attempting to reconnect to the selected physical output.
     midi_bridge_connecting: Arc<AtomicBool>,
+    /// Per-target connection status write-through (Checkpoint 6) — every
+    /// entry in the ordered target list, not just the display-primary
+    /// (`midi_bridge_connected`/`midi_bridge_connecting` above stay index-0
+    /// only, kept as the simpler API the standalone transport panel and any
+    /// future single-value consumer can keep relying on). Mirrors
+    /// `last_device`/`last_slot_types`'s worker-thread-only-mutation pattern.
+    /// Keyed by descriptor-match (`midi_watcher::matches`), not index — the
+    /// editor's persisted `midi_out_targets` list and the worker's live
+    /// `targets` can momentarily disagree in length/order (mid-reorder, or
+    /// an add pushed via `device_change_tx` but not yet processed by the
+    /// worker); index alignment would show row N's status for a different
+    /// device than row N's descriptor during that window, while
+    /// descriptor-match degrades safely to "no match found" (rendered as
+    /// Absent) instead of showing the wrong device's state.
+    midi_target_status: Arc<parking_lot::Mutex<Vec<midi_clock::TargetStatus>>>,
     /// Timing statistics from the MIDI clock worker (updated once per beat).
     midi_clock_stats: Arc<midi_clock::AtomicClockStats>,
     /// Polled hardware delay float stored as u32 bits (f32::from_bits).
@@ -352,6 +367,8 @@ impl Default for EtherTap {
         // rewiring this write-through onto the multi-target list is
         // Checkpoint 3/4's job.
         let midi_out_device_autopick: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let midi_target_status: Arc<parking_lot::Mutex<Vec<midi_clock::TargetStatus>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
         let midi_worker = midi_clock::MidiClockWorker::new(
             params.midi_clock_enabled_atom.clone(),
             params.midi_auto_connect_atom.clone(),
@@ -362,6 +379,7 @@ impl Default for EtherTap {
             initial_targets,
             midi_bridge_connected.clone(),
             midi_bridge_connecting.clone(),
+            midi_target_status.clone(),
             midi_clock_stats.clone(),
             initial_ppq,
             midi_out_device_autopick.clone(),
@@ -385,6 +403,7 @@ impl Default for EtherTap {
             midi_clock_activity_ts,
             midi_bridge_connected,
             midi_bridge_connecting,
+            midi_target_status,
             midi_clock_stats,
             hardware_float,
             host_bpm,
