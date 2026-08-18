@@ -217,6 +217,18 @@ pub struct MidiClockWorker {
     /// scope, same posture as `last_device`/`last_slot_types`; never touched
     /// by `process()`.
     device_history: Arc<parking_lot::Mutex<String>>,
+    /// Persisted target-list write-through (Checkpoint 9) — the SAME
+    /// `Arc<Mutex<String>>` backing `params.midi_out_targets` (`src/lib.rs`
+    /// passes `params.midi_out_targets.clone()` directly, exactly mirroring
+    /// how `device_history` above is threaded from `params.midi_out_history`
+    /// — no separate `Plugin`-level Arc needed). `scan_one_target` writes the
+    /// corrected name here after connecting a `stable_id`-matched target
+    /// under a renamed live port, so a future restart starts from the
+    /// corrected name instead of re-discovering the rename via `stable_id`
+    /// matching on every session. Worker-thread-only mutation, short-lived
+    /// lock scope, same posture as `last_device`/`last_slot_types`; never
+    /// touched by `process()`.
+    midi_out_targets: Arc<parking_lot::Mutex<String>>,
 }
 
 impl MidiClockWorker {
@@ -236,6 +248,7 @@ impl MidiClockWorker {
         midi_ppq: u8,
         midi_out_device: Arc<parking_lot::Mutex<Option<String>>>,
         device_history: Arc<parking_lot::Mutex<String>>,
+        midi_out_targets: Arc<parking_lot::Mutex<String>>,
     ) -> Self {
         Self {
             enabled,
@@ -252,6 +265,7 @@ impl MidiClockWorker {
             midi_ppq,
             midi_out_device,
             device_history,
+            midi_out_targets,
         }
     }
 
@@ -1017,16 +1031,34 @@ fn handle_port_scan(
     }
 
     let primary_idx = passthrough_primary_idx(targets);
+    let mut any_renamed = false;
     for (i, target) in targets.iter_mut().enumerate() {
-        scan_one_target(
+        let renamed = scan_one_target(
             target,
             known_ports,
             Some(i) == primary_idx,
             pass_tx,
             pass_drop_count,
         );
+        any_renamed |= renamed;
+    }
+    if any_renamed {
+        write_targets_json(targets, &worker.midi_out_targets);
     }
     update_display_status(targets, worker);
+}
+
+/// Persists the current ordered target-list descriptors as JSON into
+/// `midi_out_targets` (Checkpoint 9) — same fail-open JSON posture as
+/// `record_seen_devices`/`parse_midi_out_targets`. Called only when
+/// `scan_one_target` corrects a stored descriptor's name after a
+/// `stable_id`-matched reconnect under a renamed live port; a future
+/// restart then seeds from the corrected name instead of relying on
+/// `stable_id` matching to rediscover the rename every session.
+fn write_targets_json(targets: &[Target], midi_out_targets: &parking_lot::Mutex<String>) {
+    let descriptors: Vec<&MidiTargetDescriptor> = targets.iter().map(|t| &t.descriptor).collect();
+    let json = serde_json::to_string(&descriptors).unwrap_or_else(|_| "[]".to_string());
+    *midi_out_targets.lock() = json;
 }
 
 /// Per-target presence-check/connect/disconnect pass, run once per target by
@@ -1039,13 +1071,17 @@ fn handle_port_scan(
 /// directly against them via [`midi_watcher::matches`], so a saved target
 /// with a `stable_id` genuinely survives an OS rename here, not just in
 /// `matches()` unit tests.
+/// Returns `true` when this pass corrected `target.descriptor`'s stored name
+/// to match a live-scanned port found via `stable_id` under a different
+/// (OS-renamed) name — the caller (`handle_port_scan`) uses this to decide
+/// whether the persisted `midi_out_targets` field needs rewriting.
 fn scan_one_target(
     target: &mut Target,
     known_ports: &[MidiTargetDescriptor],
     is_primary: bool,
     pass_tx: &crossbeam_channel::Sender<Vec<u8>>,
     pass_drop_count: &Arc<AtomicU32>,
-) {
+) -> bool {
     // Passthrough only ever attaches to the current passthrough-primary —
     // drop it immediately if a reorder (or this target dropping out of
     // hardware-primary contention) means this target no longer holds that
@@ -1056,19 +1092,27 @@ fn scan_one_target(
 
     if target.suppressed {
         target.connecting = false;
-        return;
+        return false;
     }
     if target.backoff.is_cooling_down() {
         nice_trace!(
             "[EtherTap] scan_one_target: '{}' backoff cooling down, skipping",
             target.descriptor.name
         );
-        return;
+        return false;
     }
 
-    let present = known_ports
+    // Keep the matched live descriptor (not just a presence bool) — its
+    // `name` is the CURRENT name midir/loopback expects for a connect call.
+    // `target.descriptor.name` may be stale if `matches()` found this port
+    // via `stable_id` after an OS rename (Checkpoint 7 made that presence
+    // check reachable; this checkpoint fixes the connect call that follows
+    // it, which used to pass the stale saved name straight to
+    // `try_connect_out`/`try_connect_in`).
+    let matched = known_ports
         .iter()
-        .any(|p| midi_watcher::matches(&target.descriptor, p));
+        .find(|p| midi_watcher::matches(&target.descriptor, p));
+    let present = matched.is_some();
     nice_trace!(
         "[EtherTap] scan_one_target: target={:?}, present={}, connected={}",
         target.descriptor,
@@ -1076,26 +1120,37 @@ fn scan_one_target(
         target.phys_out.is_some()
     );
 
-    if present && target.phys_out.is_none() {
+    let mut renamed = false;
+    if let Some(live) = matched
+        && target.phys_out.is_none()
+    {
+        let connect_name = live.name.clone();
         nice_log!(
             "[EtherTap] scan_one_target: attempting to connect to {:?}",
-            target.descriptor.name
+            connect_name
         );
         target.connecting = true;
-        target.phys_out = try_connect_out(&target.descriptor.name);
+        target.phys_out = try_connect_out(&connect_name);
         if target.phys_out.is_some() {
             target.backoff.record_success();
-            if is_primary {
-                target.phys_in = try_connect_in(
-                    &target.descriptor.name,
-                    pass_tx.clone(),
-                    pass_drop_count.clone(),
+            if connect_name != target.descriptor.name {
+                nice_log!(
+                    "[EtherTap] scan_one_target: '{}' reconnected under renamed live port '{}' \
+                     (matched via stable_id) — updating stored descriptor",
+                    target.descriptor.name,
+                    connect_name
                 );
+                target.descriptor = live.clone();
+                renamed = true;
+            }
+            if is_primary {
+                target.phys_in =
+                    try_connect_in(&connect_name, pass_tx.clone(), pass_drop_count.clone());
                 if target.phys_in.is_none() {
                     nice_warn!(
                         "[EtherTap] MIDI passthrough unavailable: \
                                 no input port matching '{}'",
-                        target.descriptor.name
+                        connect_name
                     );
                 }
             }
@@ -1115,6 +1170,7 @@ fn scan_one_target(
         // or !present && phys_out.is_none() (absent, awaiting reconnect).
         target.connecting = false;
     }
+    renamed
 }
 
 /// Try to connect `phys_out` to `device_name`. First consults the
@@ -1225,6 +1281,7 @@ mod tests {
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
             Arc::new(parking_lot::Mutex::new("[]".to_string())),
         )
     }
@@ -2053,8 +2110,16 @@ mod tests {
     /// carries its original name + a `stable_id`; the live-scanned port
     /// reports the SAME `stable_id` under a DIFFERENT (OS-renamed) name — if
     /// `scan_one_target`'s presence check fell back to name equality (the
-    /// bug this checkpoint fixes), this live port would never match and the
+    /// bug Checkpoint 7 fixed), this live port would never match and the
     /// target would stay disconnected forever.
+    ///
+    /// The loopback port is registered under the RENAMED (live) name, not
+    /// the saved one — Checkpoint 9 closed a follow-on bug where presence
+    /// detection matched via `stable_id` but the actual connect call still
+    /// used the stale saved name; see
+    /// `scan_one_target_connects_using_live_name_after_rename_and_persists_it`
+    /// for the dedicated regression test that pins that behavior with a
+    /// loopback port registered ONLY under the stale name absent.
     #[test]
     fn scan_one_target_reconnects_via_stable_id_despite_renamed_live_port() {
         let name = format!(
@@ -2062,7 +2127,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         );
-        let _port = midi_loopback::register(&name, midi_loopback::DEFAULT_CAPACITY)
+        let renamed_name = format!("{name} (renamed)");
+        let _port = midi_loopback::register(&renamed_name, midi_loopback::DEFAULT_CAPACITY)
             .expect("register loopback for stable_id-rename test");
 
         // Saved target: original name + a stable_id (macOS coremidi unique_id
@@ -2075,7 +2141,7 @@ mod tests {
         // Live scan: same stable_id, but a display name that no longer
         // matches the saved one at all.
         let renamed_live_port = MidiTargetDescriptor {
-            name: format!("{name} (renamed)"),
+            name: renamed_name.clone(),
             stable_id: Some(777),
         };
         let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
@@ -2091,8 +2157,81 @@ mod tests {
         assert!(
             target.phys_out.is_some(),
             "presence check must match via stable_id even though the live-scanned port's name \
-             differs entirely from the saved target's name — connecting via the target's own \
-             (original) name, which is what's registered in the loopback registry"
+             differs entirely from the saved target's name — connecting via the LIVE (renamed) \
+             name, which is what's registered in the loopback registry"
+        );
+        assert_eq!(
+            target.descriptor.name, renamed_name,
+            "a successful reconnect under a renamed live port must update the stored descriptor"
+        );
+    }
+
+    /// Checkpoint 9: the ACTUAL connect call must use the live-scanned
+    /// current name, not the stale saved name. Unlike the Checkpoint 7 test
+    /// above (which registers the loopback port under the saved/original
+    /// name, so a stale-name connect attempt happens to succeed anyway),
+    /// this test registers the loopback port ONLY under the NEW (renamed)
+    /// name — a stale-name `try_connect_out` call would fail to find it at
+    /// all. Also asserts the corrected name is written back to the
+    /// persisted `midi_out_targets` field via `handle_port_scan`'s
+    /// write-through, so a future restart doesn't need to rediscover the
+    /// rename via `stable_id` matching every session.
+    #[test]
+    fn scan_one_target_connects_using_live_name_after_rename_and_persists_it() {
+        let old_name = format!(
+            "EtherTap Test Reconnect Old {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let new_name = format!("{old_name} (renamed)");
+        // Only the NEW name is registered — a stale-name connect must fail.
+        let _port = midi_loopback::register(&new_name, midi_loopback::DEFAULT_CAPACITY)
+            .expect("register loopback under the renamed name only");
+
+        let worker = make_test_worker(false);
+        *worker.midi_out_targets.lock() = serde_json::to_string(&vec![MidiTargetDescriptor {
+            name: old_name.clone(),
+            stable_id: Some(4242),
+        }])
+        .unwrap();
+
+        let mut known_ports: Vec<MidiTargetDescriptor> = Vec::new();
+        let mut targets = vec![Target::new(MidiTargetDescriptor {
+            name: old_name.clone(),
+            stable_id: Some(4242),
+        })];
+        let (pass_tx, pass_drop_count, _pass_rx) = scan_channels();
+
+        handle_port_scan(
+            &[MidiTargetDescriptor {
+                name: new_name.clone(),
+                stable_id: Some(4242),
+            }],
+            &mut known_ports,
+            &mut targets,
+            &pass_tx,
+            &pass_drop_count,
+            &worker,
+        );
+
+        assert!(
+            targets[0].phys_out.is_some(),
+            "must actually connect using the live-scanned (renamed) name, not the stale saved name"
+        );
+        assert_eq!(
+            targets[0].descriptor.name, new_name,
+            "the in-memory Target descriptor must be corrected to the live name"
+        );
+
+        let persisted: Vec<MidiTargetDescriptor> =
+            serde_json::from_str(&worker.midi_out_targets.lock()).unwrap();
+        assert_eq!(
+            persisted,
+            vec![MidiTargetDescriptor {
+                name: new_name,
+                stable_id: Some(4242),
+            }],
+            "the corrected name must be written back to the persisted midi_out_targets field"
         );
     }
 
@@ -2164,6 +2303,7 @@ mod tests {
             24,
             Arc::new(parking_lot::Mutex::new(None)),
             Arc::new(parking_lot::Mutex::new("[]".to_string())),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
         );
 
         let bc = bridge_connected.clone();
@@ -2228,6 +2368,7 @@ mod tests {
             24,
             Arc::new(parking_lot::Mutex::new(None)),
             Arc::new(parking_lot::Mutex::new("[]".to_string())),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
         );
 
         let bc = bridge_connected.clone();
@@ -2287,6 +2428,7 @@ mod tests {
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
             Arc::new(parking_lot::Mutex::new("[]".to_string())),
         );
 
