@@ -185,6 +185,45 @@ pub fn matches(target: &MidiTargetDescriptor, live: &MidiTargetDescriptor) -> bo
     }
 }
 
+// ─── Device history (Checkpoint 8) ──────────────────────────────────────────
+
+/// Cap on the persisted device-history list ("Recently used" section of the
+/// target-add UI). ~20 keeps the list useful (a handful of screens' worth of
+/// devices a user has ever plugged in or targeted) without growing
+/// unboundedly across a long-running session — implementer's call per the
+/// spec's Checkpoint 8 row, no evidence a different number is clearly better.
+pub const DEVICE_HISTORY_CAP: usize = 20;
+
+/// Records one live-scanned (or added-as-target) device into the persisted
+/// device-history list, returning the updated list.
+///
+/// Dedup identity is [`matches`] (`stable_id`-if-both-Some else name) — a
+/// device already in history collapses to its single existing entry instead
+/// of growing unboundedly on every port-scan tick. Tie-break: the incoming
+/// `seen` descriptor's data always replaces the stored entry's (freshest
+/// info wins — e.g. a `stable_id` CoreMIDI only finishes reading on a later
+/// scan), and the surviving/new entry moves to the end of the list. That
+/// last part is what gives eviction its LRU-by-last-seen behavior "for
+/// free": the least-recently-seen entry is always at index 0.
+///
+/// Cap + eviction: once a genuinely new entry pushes the list past `cap`,
+/// the oldest (front) entry is evicted. LRU-by-last-seen was chosen over
+/// plain insertion-order because "recently used" is explicitly a recency
+/// feature — insertion-order-only would let a device seen once at session
+/// start crowd out devices actually used more recently.
+pub fn record_device_history(
+    mut history: Vec<MidiTargetDescriptor>,
+    seen: &MidiTargetDescriptor,
+    cap: usize,
+) -> Vec<MidiTargetDescriptor> {
+    history.retain(|h| !matches(h, seen));
+    history.push(seen.clone());
+    if history.len() > cap {
+        history.remove(0);
+    }
+    history
+}
+
 // ─── Public types ──────────────────────────────────────────────────────────────
 
 /// Channels for MIDI device list updates.
@@ -648,6 +687,61 @@ mod tests {
             !planner_b.needs_enumeration(50),
             "planner_b must not observe planner_a's dirty flag"
         );
+    }
+
+    // ── record_device_history (Checkpoint 8) ────────────────────────────
+
+    /// Re-seeing a device already in history (same identity via `matches()`)
+    /// must collapse to one entry, not append a duplicate — otherwise every
+    /// port-scan tick would grow the list unboundedly for an always-present
+    /// device.
+    #[test]
+    fn record_device_history_dedupes_existing_entry() {
+        let history = vec![descriptor("Mixer", Some(1))];
+        let updated = record_device_history(history, &descriptor("Mixer", Some(1)), 20);
+        assert_eq!(updated, vec![descriptor("Mixer", Some(1))]);
+    }
+
+    /// Tie-break on re-seeing a known device: the incoming descriptor's data
+    /// replaces the stored one (freshest info wins) — e.g. a `stable_id`
+    /// CoreMIDI only finishes reading on a later scan must overwrite an
+    /// earlier `None` recorded for the same name.
+    #[test]
+    fn record_device_history_prefers_incoming_descriptor_data() {
+        let history = vec![descriptor("Mixer", None)];
+        let updated = record_device_history(history, &descriptor("Mixer", Some(7)), 20);
+        assert_eq!(updated, vec![descriptor("Mixer", Some(7))]);
+    }
+
+    /// Re-seeing an existing entry moves it to the end of the list — this is
+    /// the LRU-by-last-seen behavior the cap/eviction logic relies on: the
+    /// least-recently-seen entry must always be at index 0.
+    #[test]
+    fn record_device_history_moves_reseen_entry_to_end() {
+        let history = vec![descriptor("A", None), descriptor("B", None)];
+        let updated = record_device_history(history, &descriptor("A", None), 20);
+        assert_eq!(updated, vec![descriptor("B", None), descriptor("A", None)]);
+    }
+
+    /// Cap + eviction: pushing a genuinely new entry past `cap` evicts the
+    /// oldest (front, least-recently-seen) entry, never a more-recent one.
+    #[test]
+    fn record_device_history_evicts_oldest_entry_past_cap() {
+        let history = vec![descriptor("A", None), descriptor("B", None)];
+        let updated = record_device_history(history, &descriptor("C", None), 2);
+        assert_eq!(updated, vec![descriptor("B", None), descriptor("C", None)]);
+    }
+
+    /// A device once seen, then never seen again, stays in history until
+    /// evicted by the cap — this is the actual "recently used" persistence
+    /// contract (spec's Checkpoint 8 success criterion): removal/disappearance
+    /// alone must not drop the entry.
+    #[test]
+    fn record_device_history_retains_entry_after_device_disappears() {
+        let history = record_device_history(Vec::new(), &descriptor("Mixer", Some(1)), 20);
+        // Simulate a later scan that no longer includes "Mixer" — nothing
+        // calls record_device_history for it, so it must simply persist.
+        assert_eq!(history, vec![descriptor("Mixer", Some(1))]);
     }
 
     /// `spawn()` seeds `last_update_ts` and `has_update` from the initial

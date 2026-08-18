@@ -215,6 +215,17 @@ pub struct EtherTapParams {
     #[persist = "midi-out-targets"]
     pub midi_out_targets: Arc<Mutex<String>>,
 
+    // ── MIDI device history (persisted, not automatable — JSON string) ───
+    /// JSON-encoded `Vec<crate::midi_watcher::MidiTargetDescriptor>` —
+    /// every device ever live-scanned or ever added as a target, deduped via
+    /// `midi_watcher::matches()` and capped at
+    /// `midi_watcher::DEVICE_HISTORY_CAP`. Backs the "Recently used" section
+    /// of the target-add UI (design doc's state (d)). Written from the MIDI
+    /// clock worker's `device_watch_rx` arm (see `src/midi_clock.rs`), never
+    /// from `process()`.
+    #[persist = "midi-out-history"]
+    pub midi_out_history: Arc<Mutex<String>>,
+
     // ── MIDI auto-connect (automatable + worker-facing atom) ─────────────
     #[id = "midi_auto_connect"]
     pub midi_auto_connect: BoolParam,
@@ -322,6 +333,7 @@ impl Default for EtherTapParams {
             midi_clock_ppq: EnumParam::new("MIDI Clock PPQ", Ppq::P24),
             midi_clock_ppq_atom: Arc::new(AtomicU8::new(24)),
             midi_out_targets: Arc::new(Mutex::new("[]".to_string())),
+            midi_out_history: Arc::new(Mutex::new("[]".to_string())),
             midi_auto_connect: BoolParam::new("MIDI Auto-Connect", false),
             midi_auto_connect_atom: Arc::new(AtomicBool::new(false)),
             rate_sync_mode: EnumParam::new("Rate Sync Mode", SyncMode::OnChange),

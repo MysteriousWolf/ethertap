@@ -383,6 +383,7 @@ impl Default for EtherTap {
             midi_clock_stats.clone(),
             initial_ppq,
             midi_out_device_autopick.clone(),
+            params.midi_out_history.clone(),
         );
         std::thread::Builder::new()
             .name("ethertap-midi-clk".into())

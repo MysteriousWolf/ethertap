@@ -208,6 +208,15 @@ pub struct MidiClockWorker {
     /// picks, mirroring the network worker's `last_device` pattern (see
     /// CLAUDE.md). Read by the editor's Select button / device picker.
     midi_out_device: Arc<parking_lot::Mutex<Option<String>>>,
+    /// Persisted device-history write-through (Checkpoint 8) — JSON-encoded
+    /// `Vec<MidiTargetDescriptor>`, mirrors `midi_out_targets`'s exact shape.
+    /// Updated on every `device_watch_rx` broadcast (every live-scanned
+    /// device, whether ever targeted or not — see `record_seen_devices`'s
+    /// doc for why the watcher-broadcast arm is the write site, not the
+    /// editor's add action). Worker-thread-only mutation, short-lived lock
+    /// scope, same posture as `last_device`/`last_slot_types`; never touched
+    /// by `process()`.
+    device_history: Arc<parking_lot::Mutex<String>>,
 }
 
 impl MidiClockWorker {
@@ -226,6 +235,7 @@ impl MidiClockWorker {
         clock_stats: Arc<AtomicClockStats>,
         midi_ppq: u8,
         midi_out_device: Arc<parking_lot::Mutex<Option<String>>>,
+        device_history: Arc<parking_lot::Mutex<String>>,
     ) -> Self {
         Self {
             enabled,
@@ -241,6 +251,7 @@ impl MidiClockWorker {
             clock_stats,
             midi_ppq,
             midi_out_device,
+            device_history,
         }
     }
 
@@ -880,6 +891,7 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                                 &pass_drop_count,
                                 &worker,
                             );
+                            record_seen_devices(&ports_now, &worker.device_history);
                         }
                     }
 
@@ -932,6 +944,35 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
 /// still wraps names with `stable_id: None`, same as loopback ports. Either
 /// way `matches()` is the single shared matching function — no more re-
 /// wrapping a bare name into a `stable_id: None` descriptor here.
+/// Records every device in a fresh watcher broadcast into the persisted
+/// device-history field (Checkpoint 8), read/write-through the same JSON
+/// posture as `midi_out_targets` (fail-open on malformed JSON, see
+/// `parse_midi_out_targets` in `src/lib.rs`).
+///
+/// Hooked into `device_watch_rx` (the watcher's own broadcast), not into
+/// `handle_port_scan`'s periodic-timer fallback arm or the editor's add
+/// action: the design doc's stated intent is "every device ever seen live-
+/// scanned OR ever added as a target" — a device the user never added but
+/// that was once plugged in must still show up in "recently used" (state
+/// (d)). The watcher-broadcast arm is the one call site that observes every
+/// live-scanned device unconditionally, including ones never added as a
+/// target; anything ever added as a target was necessarily live-scanned
+/// first (the editor's "new devices" add bucket is sourced from the live
+/// scan), so this single hook covers both halves of the requirement without
+/// a second write site.
+fn record_seen_devices(seen: &[MidiTargetDescriptor], device_history: &parking_lot::Mutex<String>) {
+    if seen.is_empty() {
+        return;
+    }
+    let mut history: Vec<MidiTargetDescriptor> =
+        serde_json::from_str(&device_history.lock()).unwrap_or_default();
+    for d in seen {
+        history = midi_watcher::record_device_history(history, d, midi_watcher::DEVICE_HISTORY_CAP);
+    }
+    let json = serde_json::to_string(&history).unwrap_or_else(|_| "[]".to_string());
+    *device_history.lock() = json;
+}
+
 fn handle_port_scan(
     ports_now: &[MidiTargetDescriptor],
     known_ports: &mut Vec<MidiTargetDescriptor>,
@@ -1184,6 +1225,7 @@ mod tests {
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
         )
     }
 
@@ -1449,6 +1491,57 @@ mod tests {
             targets.is_empty(),
             "auto_connect OFF must leave the target list untouched — fully manual, no surprise automation"
         );
+    }
+
+    // ── record_seen_devices (Checkpoint 8) ──────────────────────────────
+
+    /// A watcher broadcast writes every seen device into the persisted
+    /// `device_history` field as JSON — the write-through counterpart of
+    /// `midi_watcher::record_device_history`'s pure logic.
+    #[test]
+    fn record_seen_devices_writes_json_history() {
+        let device_history = parking_lot::Mutex::new("[]".to_string());
+        record_seen_devices(&[descriptor("Mixer")], &device_history);
+
+        let history: Vec<MidiTargetDescriptor> =
+            serde_json::from_str(&device_history.lock()).unwrap();
+        assert_eq!(history, vec![descriptor("Mixer")]);
+    }
+
+    /// A device present in the persisted history from a previous broadcast,
+    /// then absent from a later `ports_now` scan (unplugged), stays recorded
+    /// — `record_seen_devices` is only ever called with what's currently
+    /// live, so it must never drop entries for devices it wasn't told about
+    /// this round. This is the actual "recently used after disappearing"
+    /// contract (spec's Checkpoint 8 success criterion).
+    #[test]
+    fn record_seen_devices_retains_history_for_devices_not_in_latest_scan() {
+        let device_history = parking_lot::Mutex::new("[]".to_string());
+        record_seen_devices(&[descriptor("Mixer")], &device_history);
+        // Later broadcast: "Mixer" no longer present (unplugged).
+        record_seen_devices(&[descriptor("Other Device")], &device_history);
+
+        let history: Vec<MidiTargetDescriptor> =
+            serde_json::from_str(&device_history.lock()).unwrap();
+        assert!(
+            history.contains(&descriptor("Mixer")),
+            "a device once seen, then absent from a later scan, must remain in history"
+        );
+        assert!(history.contains(&descriptor("Other Device")));
+    }
+
+    /// An empty broadcast (e.g. all ports briefly gone) must not clobber
+    /// existing history — `record_seen_devices` short-circuits on an empty
+    /// `seen` slice rather than parsing/rewriting the field for a no-op.
+    #[test]
+    fn record_seen_devices_empty_broadcast_is_a_no_op() {
+        let device_history = parking_lot::Mutex::new("[]".to_string());
+        record_seen_devices(&[descriptor("Mixer")], &device_history);
+        record_seen_devices(&[], &device_history);
+
+        let history: Vec<MidiTargetDescriptor> =
+            serde_json::from_str(&device_history.lock()).unwrap();
+        assert_eq!(history, vec![descriptor("Mixer")]);
     }
 
     #[test]
@@ -2070,6 +2163,7 @@ mod tests {
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
         );
 
         let bc = bridge_connected.clone();
@@ -2133,6 +2227,7 @@ mod tests {
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
         );
 
         let bc = bridge_connected.clone();
@@ -2192,6 +2287,7 @@ mod tests {
             Arc::new(AtomicClockStats::default()),
             24,
             Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(parking_lot::Mutex::new("[]".to_string())),
         );
 
         let bc = bridge_connected.clone();

@@ -360,12 +360,8 @@ fn passthrough_primary_name<'a>(
 /// Splits live-scanned devices not already in the target list into
 /// "recently used" (present in `history`) and "new" (not present in
 /// `history`) — design doc's states (d)/(e). `history` is a slice of
-/// previously-seen device names; the Checkpoint 4a call site currently always
-/// passes an empty slice — no persisted device-history data source exists yet
-/// in this codebase (out of this checkpoint's, and the spec's, scope to add).
-/// The split is real classification logic (testable, ready for a future
-/// history source) rather than a stub, so the "new" bucket degrades
-/// gracefully to "everything not yet targeted" in the meantime.
+/// previously-seen device names, sourced from the persisted device-history
+/// field (Checkpoint 8) at this function's call site.
 ///
 /// `new_devices` returns full descriptors (not just names) — Checkpoint 7:
 /// the only bucket with a working add action needs to carry `stable_id`
@@ -1556,7 +1552,8 @@ impl EtherTapEditor {
         // the scan popup / old device picker it replaces. Two sections:
         // ordered Targets (state icons a/b/c + passthrough-primary badge,
         // up/down reorder, disconnect, remove) and Available to add
-        // (recently-used — non-interactive, no history source yet, F-3 /
+        // (recently-used — real history source since Checkpoint 8, still
+        // non-interactive (no add action) — that's a separate follow-up /
         // new — one-click add).
         if self.show_midi_targets {
             let last_update = data.midi_last_update_ts.load(Ordering::Relaxed);
@@ -1675,12 +1672,14 @@ impl EtherTapEditor {
 
             // ── Available to add: recently used / new ─────────────────────
             let targeted_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
-            // `history` is empty — no persisted device-history data source
-            // exists yet in this codebase (out of this spec's scope to add);
-            // every not-currently-targeted live device is classified "new"
-            // until one lands. See report's judgment-call notes.
+            // Real device-history data source (Checkpoint 8) — every device
+            // ever live-scanned or ever added as a target, written by the
+            // MIDI clock worker's `device_watch_rx` arm (`src/midi_clock.rs`).
+            let history: Vec<crate::midi_watcher::MidiTargetDescriptor> =
+                serde_json::from_str(&data.params.midi_out_history.lock()).unwrap_or_default();
+            let history_names: Vec<String> = history.iter().map(|h| h.name.clone()).collect();
             let (recently_used, new_devices) =
-                classify_available_devices(&self.midi_out_ports, &targeted_names, &[]);
+                classify_available_devices(&self.midi_out_ports, &targeted_names, &history_names);
 
             modal_col = modal_col.push(vgap(4.0));
             modal_col = modal_col.push(t!("RECENTLY USED").size(8).color(PALETTE.text_dim));
