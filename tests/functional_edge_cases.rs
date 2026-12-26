@@ -220,14 +220,16 @@ fn all_slots_hard_reset_covers_all_compatible() {
     mock.clear_msgs();
 
     harness.set_param_normalized("force_sync_phase", 1.0);
-    let done = step_until(&mut harness, 120.0, Duration::from_secs(5), |_| {
-        !mock
-            .received_filtered(|m| m.is_mute() == Some((1, false)))
-            .is_empty()
-            && !mock
-                .received_filtered(|m| m.is_mute() == Some((3, false)))
-                .is_empty()
-    });
+    // Force Phase is quantised to the next bar downbeat, so the transport has
+    // to reach beat 4 before the armed Hard Reset dispatches.
+    step_n_beats(&mut harness, 5, 120.0, 0);
+    std::thread::sleep(Duration::from_millis(500));
+    let done = !mock
+        .received_filtered(|m| m.is_mute() == Some((1, false)))
+        .is_empty()
+        && !mock
+            .received_filtered(|m| m.is_mute() == Some((3, false)))
+            .is_empty();
     assert!(done, "hard reset should unmute both slot 1 and slot 3");
 
     // Verify mute arrived for both slots.
@@ -517,12 +519,17 @@ fn mixed_rate_continuous_phase_on_change_no_interference() {
 
     harness.set_param_normalized("rate_sync_mode", 1.0); // Continuous
     harness.set_param_normalized("phase_sync_mode", 0.5); // OnChange
-    step(&mut harness, 120.0); // mirror atoms
+    // Switching phase mode is itself a realignment request: it arms a Hard
+    // Reset at the next bar.  Run through that bar and clear it so the
+    // beat-crossing assertions below observe only Continuous rate syncs.
+    let pos = step_n_beats(&mut harness, 5, 120.0, 0);
+    std::thread::sleep(Duration::from_millis(400));
+    mock.clear_msgs();
 
     let before = mock.sync_count(1);
 
     // 4 beats of Continuous rate syncs — must arrive without Hard Reset mutes.
-    step_n_beats(&mut harness, 4, 120.0, 0);
+    step_n_beats(&mut harness, 4, 120.0, pos);
     std::thread::sleep(Duration::from_millis(200));
 
     let rate_syncs = mock.sync_count(1) - before;
@@ -1013,13 +1020,14 @@ fn force_sync_phase_single_slot_targets_selected_slot() {
     harness.set_param_normalized("fx_slot", 2.0 / 7.0); // slot 3 = (3-1)/7
     step(&mut harness, 120.0); // let atoms mirror
 
-    // Trigger Hard Reset.
+    // Trigger Hard Reset.  Quantised to the next bar downbeat (beat 4), so the
+    // transport has to run through it before the dispatch happens.
     harness.set_param_normalized("force_sync_phase", 1.0);
-    let done = step_until(&mut harness, 120.0, Duration::from_secs(5), |_| {
-        !mock
-            .received_filtered(|m| m.is_mute() == Some((3, false)))
-            .is_empty()
-    });
+    step_n_beats(&mut harness, 5, 120.0, 0);
+    std::thread::sleep(Duration::from_millis(500));
+    let done = !mock
+        .received_filtered(|m| m.is_mute() == Some((3, false)))
+        .is_empty();
     assert!(
         done,
         "slot 3 never received Hard Reset unmute in single-slot mode"

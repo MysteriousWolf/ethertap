@@ -17,7 +17,9 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::harness_util::{E2E_LOCK, connect, drain_auto_sync, step, step_until, wait_for_audit};
+use common::harness_util::{
+    E2E_LOCK, connect, drain_auto_sync, step, step_n_beats, step_until, wait_for_audit,
+};
 use common::{MockMixer, SlotState};
 use ethertap::EtherTap;
 use vst_runtime::Harness;
@@ -165,13 +167,15 @@ fn force_sync_phase_sends_hard_reset_sequence() {
     wait_for_audit(&mut harness);
     mock.clear_msgs();
 
+    // Force Phase is quantised to the next bar downbeat — drive the transport
+    // through beat 4 so the armed Hard Reset dispatches.
     harness.set_param_normalized("force_sync_phase", 1.0);
-    let reset = step_until(&mut harness, 120.0, Duration::from_secs(5), |_| {
-        // Unmute (mix/on 1) is the tail of the hard-reset sequence.
-        !mock
-            .received_filtered(|m| m.is_mute() == Some((1, false)))
-            .is_empty()
-    });
+    step_n_beats(&mut harness, 5, 120.0, 0);
+    std::thread::sleep(Duration::from_millis(500));
+    // Unmute (mix/on 1) is the tail of the hard-reset sequence.
+    let reset = !mock
+        .received_filtered(|m| m.is_mute() == Some((1, false)))
+        .is_empty();
     assert!(reset, "hard reset never completed at the mock");
 
     // Sequence: mute → delay-time set → unmute, in order. A racing reconnect

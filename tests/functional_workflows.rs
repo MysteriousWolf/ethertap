@@ -414,6 +414,59 @@ fn midi_clock_bpm_change_inserts_silence_gap() {
     harness.deactivate();
 }
 
+// ── Test 8b: MIDI clock — phase-sync mode switch realigns ────────────────────
+
+/// Switching `phase_sync_mode` is an explicit realignment request: the clock
+/// worker inserts the same silence gap as a BPM change, then holds until the
+/// next bar downbeat before resuming, so receivers re-lock on the DAW's
+/// downbeat.  This test covers the gap and the resumption; which tick counts as
+/// a downbeat is unit-tested by `tick_is_bar_downbeat_*` in `src/lib.rs`.
+#[test]
+fn midi_clock_phase_mode_switch_inserts_gap_then_resumes() {
+    let _guard = E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut harness = Harness::<EtherTap>::new(44_100.0, 256).expect("EtherTap init");
+    let sink = setup_loopback_sink(&mut harness, "phase-align");
+
+    // Establish a running clock at 120 BPM (2 beats = 48 ticks at PPQ 24).
+    let pos_after_base = step_n_beats(&mut harness, 2, 120.0, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    let baseline = sink.total_clocks();
+    assert!(
+        baseline >= 2 * 24,
+        "need baseline ticks before the mode switch, got {baseline}"
+    );
+
+    // Manual → OnChange.  The mode itself never fires on a beat crossing, so
+    // any tick suppression below can only come from the realignment.
+    harness.set_param_normalized("phase_sync_mode", 0.5);
+    step_at(&mut harness, 120.0, pos_after_base);
+
+    // One beat at 120 BPM is ~430 ms of wall clock here — well inside the
+    // 1 500 ms minimum gap.
+    let pos_in_gap = step_n_beats(&mut harness, 1, 120.0, pos_after_base + 256);
+    let mid_gap_count = sink.total_clocks();
+    // Allow +2 for ticks already queued before PhaseAlign reached the worker.
+    assert!(
+        mid_gap_count <= baseline + 2,
+        "ticks must be suppressed during the phase realignment gap \
+         (baseline={baseline}, got {mid_gap_count})"
+    );
+
+    // Let the gap expire, then drive enough beats to pass a bar downbeat.
+    std::thread::sleep(Duration::from_millis(1_300));
+    step_n_beats(&mut harness, 5, 120.0, pos_in_gap);
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert!(
+        sink.total_clocks() > mid_gap_count + 10,
+        "ticks must resume after the realignment gap (mid_gap={mid_gap_count}, after={})",
+        sink.total_clocks()
+    );
+
+    harness.deactivate();
+}
+
 // ── Test 9: MIDI clock PPQ accuracy ─────────────────────────────────────────
 
 /// Driving exactly N beats produces exactly N × PPQ clock bytes for each

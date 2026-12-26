@@ -133,17 +133,35 @@ impl AtomicClockStats {
 
 // ─── Clock message ────────────────────────────────────────────────────────────
 
+/// Which grid boundary the worker holds for before resuming clock output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignTarget {
+    /// No hold — forward ticks immediately.
+    None,
+    /// Hold until the next quarter-note boundary.
+    Beat,
+    /// Hold until the next bar downbeat.
+    Bar,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ClockMsg {
     /// A single 0xF8 clock pulse.
     /// `on_beat` is true when this tick falls exactly on a quarter-note boundary
-    /// (tick_index % ppq == 0); used to phase-align resumption after a gap.
-    Tick { on_beat: bool },
+    /// (tick_index % ppq == 0); `on_bar` is true when it additionally falls on a
+    /// bar downbeat.  Both are used to phase-align resumption after a gap.
+    Tick { on_beat: bool, on_bar: bool },
 
     /// BPM changed significantly (> 0.5 BPM).
     /// Worker inserts a 1 500 ms silence, then waits for the next beat-boundary
     /// tick before resuming, giving receivers a clean phase-locked restart.
     BpmChanged { new_bpm: f64 },
+
+    /// User-driven phase realignment (phase-sync mode switched, or Force Phase
+    /// pressed).  Same silence gap as `BpmChanged`, but resumption is held until
+    /// the next *bar* downbeat rather than the next beat, so the clock restarts
+    /// on the DAW's downbeat after a pause of a few beats.
+    PhaseAlign { bpm: f64 },
 
     /// Transport moved from stopped → playing.
     /// No silence gap is inserted; the worker simply holds off until the next
@@ -185,6 +203,13 @@ pub struct MidiClockWorker {
     /// match; does not touch the persisted `midi_out_targets` field (design
     /// doc: "Manual disconnect vs. target-list membership").
     disconnect_rx: Receiver<MidiTargetDescriptor>,
+    /// Session-only manual-reconnect channel — counterpart to
+    /// `disconnect_rx` above. The editor's "reconnect" action (shown only on
+    /// a row the worker has published as [`TargetLiveState::Suppressed`])
+    /// sends the descriptor to un-suppress. Matched via
+    /// [`midi_watcher::matches`] and calls `Target::unsuppress()` on the
+    /// first match, mirroring `disconnect_rx`'s handling exactly.
+    reconnect_rx: Receiver<MidiTargetDescriptor>,
     device_watch_rx: Receiver<Vec<MidiTargetDescriptor>>,
     initial_targets: Vec<MidiTargetDescriptor>,
     /// Display/GUI status, derived from `targets[0]` (any type — hardware or
@@ -239,6 +264,7 @@ impl MidiClockWorker {
         clock_rx: Receiver<ClockMsg>,
         device_change_rx: Receiver<Vec<MidiTargetDescriptor>>,
         disconnect_rx: Receiver<MidiTargetDescriptor>,
+        reconnect_rx: Receiver<MidiTargetDescriptor>,
         device_watch_rx: Receiver<Vec<MidiTargetDescriptor>>,
         initial_targets: Vec<MidiTargetDescriptor>,
         bridge_connected: Arc<AtomicBool>,
@@ -256,6 +282,7 @@ impl MidiClockWorker {
             clock_rx,
             device_change_rx,
             disconnect_rx,
+            reconnect_rx,
             device_watch_rx,
             initial_targets,
             bridge_connected,
@@ -351,9 +378,13 @@ pub enum TargetLiveState {
     Connected,
     /// (b) a connection attempt is in flight.
     Connecting,
-    /// (c) neither of the above — absent from the live port scan, cooling
-    /// down after a failed attempt, or session-suppressed.
+    /// (c) neither of the above — absent from the live port scan, or
+    /// cooling down after a failed attempt.
     Absent,
+    /// User-initiated session disconnect (`Target::suppress()`), distinct
+    /// from `Absent` — the editor uses this to show a "reconnect" action
+    /// instead of just an inert "waiting to reconnect" icon.
+    Suppressed,
 }
 
 /// One entry of the worker→editor per-target status write-through (Checkpoint
@@ -389,6 +420,15 @@ impl Target {
         self.phys_out = None;
         self.phys_in = None;
         self.connecting = false;
+    }
+
+    /// Explicit editor "reconnect" action — counterpart to `suppress()`.
+    /// Clears the flag and resets `backoff` so `scan_one_target` retries on
+    /// its very next pass rather than sitting through whatever cooldown was
+    /// in effect when the target was suppressed.
+    fn unsuppress(&mut self) {
+        self.suppressed = false;
+        self.backoff.reset();
     }
 }
 
@@ -559,6 +599,8 @@ fn update_display_status(targets: &[Target], worker: &MidiClockWorker) {
                 TargetLiveState::Connected
             } else if t.connecting {
                 TargetLiveState::Connecting
+            } else if t.suppressed {
+                TargetLiveState::Suppressed
             } else {
                 TargetLiveState::Absent
             },
@@ -704,8 +746,10 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
 
     // ── Resync gap — silence inserted after BPM change ───────────────────────
     let mut gap_expires: Option<Instant> = None;
-    // After the gap (or on TransportStart) hold off until next beat boundary.
-    let mut waiting_for_beat: bool = false;
+    // Boundary the worker currently holds for before forwarding ticks.
+    let mut align: AlignTarget = AlignTarget::None;
+    // Boundary to arm once the active gap drains.
+    let mut align_after_gap: AlignTarget = AlignTarget::Beat;
 
     // ── Initial physical device connections (Checkpoint 3: one per target) ────
     if worker.initial_targets.is_empty() {
@@ -750,7 +794,20 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                                     .min(MAX_RESYNC_GAP_MS as f64) as u64;
                                 gap_expires = Some(Instant::now()
                                     + Duration::from_millis(gap_ms));
+                                align_after_gap = AlignTarget::Beat;
                                 // Discard timing history — the gap will corrupt intervals.
+                                last_send = None;
+                            }
+
+                            // ── User phase realignment: gap, then hold for the bar ───
+                            ClockMsg::PhaseAlign { bpm } => {
+                                let beat_ms = 60_000.0 / bpm.max(1.0);
+                                let gap_ms = (BEATS_IN_GAP * beat_ms)
+                                    .max(MIN_RESYNC_GAP_MS as f64)
+                                    .min(MAX_RESYNC_GAP_MS as f64) as u64;
+                                gap_expires = Some(Instant::now()
+                                    + Duration::from_millis(gap_ms));
+                                align_after_gap = AlignTarget::Bar;
                                 last_send = None;
                             }
 
@@ -759,8 +816,8 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                                 // Cancel any in-progress BPM-change gap — the user
                                 // explicitly restarted transport, so phase-align now
                                 // rather than waiting for the gap to drain.
-                                gap_expires      = None;
-                                waiting_for_beat = true;
+                                gap_expires = None;
+                                align       = AlignTarget::Beat;
                                 // Reset timing history so stats start fresh each play.
                                 last_send  = None;
                                 win_total  = 0;
@@ -771,33 +828,42 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                             // ── Transport stopped: gate pending ticks ─────────────────
                             ClockMsg::Stop => {
                                 // Any ticks already queued before this Stop was sent will
-                                // be consumed and silenced by the waiting_for_beat gate.
+                                // be consumed and silenced by the alignment gate.
                                 // The next TransportStart re-arms with a beat-boundary
                                 // realignment so resumption is always in-phase.
-                                gap_expires      = None;
-                                waiting_for_beat = true;
-                                last_send        = None;
+                                gap_expires = None;
+                                align       = AlignTarget::Beat;
+                                last_send   = None;
                             }
 
                             // ── Clock tick (forwarded immediately — no sleep) ─────────
-                            ClockMsg::Tick { on_beat } => {
+                            ClockMsg::Tick { on_beat, on_bar } => {
                                 // Drop ticks while a resync gap is active.
                                 if let Some(exp) = gap_expires {
                                     if Instant::now() < exp {
                                         continue; // still in gap
                                     }
-                                    // Gap over — wait for the next beat boundary.
-                                    gap_expires      = None;
-                                    waiting_for_beat = true;
-                                    last_send        = None; // discard stale timestamp
+                                    // Gap over — wait for the armed boundary.
+                                    gap_expires = None;
+                                    align       = align_after_gap;
+                                    last_send   = None; // discard stale timestamp
                                 }
 
-                                // Hold until the next quarter-note beat to phase-align.
-                                if waiting_for_beat {
-                                    if !on_beat {
-                                        continue;
+                                // Hold until the armed grid boundary to phase-align.
+                                match align {
+                                    AlignTarget::None => {}
+                                    AlignTarget::Beat => {
+                                        if !on_beat {
+                                            continue;
+                                        }
+                                        align = AlignTarget::None;
                                     }
-                                    waiting_for_beat = false;
+                                    AlignTarget::Bar => {
+                                        if !on_bar {
+                                            continue;
+                                        }
+                                        align = AlignTarget::None;
+                                    }
                                 }
 
                                 if !worker.enabled.load(Ordering::Relaxed) {
@@ -888,6 +954,22 @@ fn run_worker(worker: MidiClockWorker, output: Option<midir::MidiOutput>) {
                                 target.descriptor.name
                             );
                             target.suppress();
+                            update_display_status(&targets, &worker);
+                        }
+                    }
+
+                    // ── Session-only manual reconnect (editor "reconnect" action) ──
+                    recv(worker.reconnect_rx) -> desc => {
+                        if let Ok(target_desc) = desc
+                            && let Some(target) = targets
+                                .iter_mut()
+                                .find(|t| midi_watcher::matches(&t.descriptor, &target_desc))
+                        {
+                            nice_log!(
+                                "[EtherTap] reconnect_rx: un-suppressing '{}'",
+                                target.descriptor.name
+                            );
+                            target.unsuppress();
                             update_display_status(&targets, &worker);
                         }
                     }
@@ -1028,6 +1110,13 @@ fn handle_port_scan(
         );
         *worker.midi_out_device.lock() = Some(picked.name.clone());
         targets.push(Target::new(picked));
+        // Write through to the persisted target list immediately, not just
+        // `midi_out_device` — the editor's MIDI TARGETS modal reads ONLY
+        // `midi_out_targets` to populate its Targets section. Without this,
+        // auto-connect would light up the main panel as "Active" while the
+        // modal simultaneously showed "No targets yet", the auto-picked
+        // device having bypassed the persisted list entirely.
+        write_targets_json(targets, &worker.midi_out_targets);
     }
 
     let primary_idx = passthrough_primary_idx(targets);
@@ -1266,6 +1355,7 @@ mod tests {
         let (_clock_tx, clock_rx) = crossbeam_channel::bounded(1);
         let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
         let (_disc_tx, disconnect_rx) = crossbeam_channel::bounded(1);
+        let (_recon_tx, reconnect_rx) = crossbeam_channel::bounded(1);
         let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
         MidiClockWorker::new(
             Arc::new(AtomicBool::new(true)),
@@ -1273,6 +1363,7 @@ mod tests {
             clock_rx,
             device_change_rx,
             disconnect_rx,
+            reconnect_rx,
             device_watch_rx,
             Vec::new(),
             Arc::new(AtomicBool::new(false)),
@@ -1343,6 +1434,22 @@ mod tests {
         assert_eq!(status[2].state, TargetLiveState::Absent);
     }
 
+    /// A user-suppressed target must publish `Suppressed`, not `Absent` —
+    /// the editor needs to tell "genuinely not there" apart from "user
+    /// clicked disconnect" so it can offer a reconnect action only for the
+    /// latter.
+    #[test]
+    fn update_display_status_publishes_suppressed_distinct_from_absent() {
+        let worker = make_test_worker(false);
+        let mut suppressed = Target::new(descriptor("Target A"));
+        suppressed.suppress();
+
+        update_display_status(&[suppressed], &worker);
+
+        let status = worker.target_status.lock().clone();
+        assert_eq!(status[0].state, TargetLiveState::Suppressed);
+    }
+
     /// `update_display_status` must clear any stale rows left over from a
     /// previous pass when the new target list is empty, rather than leaving
     /// them stranded.
@@ -1371,6 +1478,28 @@ mod tests {
         assert!(target.phys_out.is_none());
         assert!(target.phys_in.is_none());
         assert!(!target.connecting);
+    }
+
+    /// `Target::unsuppress()` (the editor's "reconnect" action, counterpart
+    /// to `suppress()`) must clear the flag AND reset backoff — without the
+    /// reset, a target suppressed shortly after a failed connection attempt
+    /// would sit through the remainder of its cooldown before
+    /// `scan_one_target` retried it, so a manual reconnect click would
+    /// silently do nothing for up to `cap_ms`.
+    #[test]
+    fn target_unsuppress_clears_flag_and_resets_backoff() {
+        let mut target = Target::new(descriptor("FakeDevice"));
+        target.suppress();
+        target.backoff.record_failure();
+        assert!(target.backoff.is_cooling_down());
+
+        target.unsuppress();
+
+        assert!(!target.suppressed);
+        assert!(
+            !target.backoff.is_cooling_down(),
+            "unsuppress must reset backoff so scan_one_target retries on the very next pass"
+        );
     }
 
     /// Reproduces the Checkpoint-4b-review bug: the `device_change_rx` arm
@@ -1494,6 +1623,22 @@ mod tests {
             Some("Fake Device 1"),
             "auto-pick must write through to midi_out_device so the GUI Select button reflects it"
         );
+
+        // Bug repro: the editor's MIDI TARGETS modal reads ONLY
+        // `midi_out_targets` (not `midi_out_device`) to populate the Targets
+        // section. Without this write-through, auto-connect would show
+        // "Active" in the main panel (via `midi_out_device`/bridge_connected)
+        // while the modal simultaneously claimed "No targets yet" — the
+        // auto-picked device bypassing the persisted target list entirely.
+        let persisted: Vec<MidiTargetDescriptor> =
+            serde_json::from_str(&worker.midi_out_targets.lock()).unwrap();
+        assert_eq!(
+            persisted.len(),
+            1,
+            "auto-pick must write through to midi_out_targets so the editor's Targets list \
+             reflects the same device the main panel shows as connected"
+        );
+        assert_eq!(persisted[0].name, "Fake Device 1");
     }
 
     /// Checkpoint 7: auto-pick must clone the FULL live descriptor (name +
@@ -2304,6 +2449,7 @@ mod tests {
         let (clock_tx, clock_rx) = crossbeam_channel::bounded(1);
         let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
         let (_disc_tx, disconnect_rx) = crossbeam_channel::bounded(1);
+        let (_recon_tx, reconnect_rx) = crossbeam_channel::bounded(1);
         let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
         let bridge_connected = Arc::new(AtomicBool::new(false));
         let bridge_connecting = Arc::new(AtomicBool::new(false));
@@ -2314,6 +2460,7 @@ mod tests {
             clock_rx,
             device_change_rx,
             disconnect_rx,
+            reconnect_rx,
             device_watch_rx,
             vec![descriptor("EtherTap Test NonExistent Port 9999999")],
             bridge_connected.clone(),
@@ -2369,6 +2516,7 @@ mod tests {
         let (clock_tx, clock_rx) = crossbeam_channel::bounded(1);
         let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
         let (_disc_tx, disconnect_rx) = crossbeam_channel::bounded(1);
+        let (_recon_tx, reconnect_rx) = crossbeam_channel::bounded(1);
         let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
         let bridge_connected = Arc::new(AtomicBool::new(false));
         let bridge_connecting = Arc::new(AtomicBool::new(false));
@@ -2379,6 +2527,7 @@ mod tests {
             clock_rx,
             device_change_rx,
             disconnect_rx,
+            reconnect_rx,
             device_watch_rx,
             vec![descriptor(&port_name)],
             bridge_connected.clone(),
@@ -2415,10 +2564,13 @@ mod tests {
 
     /// End-to-end: a real `disconnect_rx` send reaches `Target::suppress()`
     /// inside `run_worker`'s select loop and flips `bridge_connected` to
-    /// false — the concrete path Checkpoint 4b's editor "disconnect" action
-    /// depends on, not just the pure `Target::suppress()` unit above.
+    /// false — the concrete path the editor's "disconnect" action depends
+    /// on, not just the pure `Target::suppress()` unit above. Continues on
+    /// to a real `reconnect_rx` send reaching `Target::unsuppress()` and
+    /// flipping `bridge_connected` back true — the editor's "reconnect"
+    /// action's concrete path.
     #[test]
-    fn run_worker_disconnect_rx_suppresses_the_display_primary_target() {
+    fn run_worker_disconnect_rx_suppresses_and_reconnect_rx_restores_the_display_primary_target() {
         let port_name = format!(
             "EtherTap Test DisconnectRx {} {:?}",
             std::process::id(),
@@ -2430,6 +2582,7 @@ mod tests {
         let (clock_tx, clock_rx) = crossbeam_channel::bounded(1);
         let (_dc_tx, device_change_rx) = crossbeam_channel::bounded(1);
         let (disconnect_tx, disconnect_rx) = crossbeam_channel::bounded(1);
+        let (reconnect_tx, reconnect_rx) = crossbeam_channel::bounded(1);
         let (_dw_tx, device_watch_rx) = crossbeam_channel::bounded(1);
         let bridge_connected = Arc::new(AtomicBool::new(false));
         let bridge_connecting = Arc::new(AtomicBool::new(false));
@@ -2440,6 +2593,7 @@ mod tests {
             clock_rx,
             device_change_rx,
             disconnect_rx,
+            reconnect_rx,
             device_watch_rx,
             vec![descriptor(&port_name)],
             bridge_connected.clone(),
@@ -2481,6 +2635,24 @@ mod tests {
         assert!(
             !bc.load(std::sync::atomic::Ordering::Acquire),
             "bridge_connected must flip false once disconnect_rx suppresses the target"
+        );
+
+        // Editor "reconnect" action — un-suppress and expect the worker to
+        // pick the target back up on its own, no remove+re-add required.
+        reconnect_tx
+            .send(descriptor(&port_name))
+            .expect("reconnect_rx must still be open");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if bc.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            bc.load(std::sync::atomic::Ordering::Acquire),
+            "bridge_connected must flip back true once reconnect_rx un-suppresses the target"
         );
 
         drop(clock_tx);

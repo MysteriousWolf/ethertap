@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "ethertap"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "EtherTap – VST3 OSC bridge for Behringer X32 / Midas M32"
 

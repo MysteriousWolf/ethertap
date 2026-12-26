@@ -139,6 +139,66 @@ fi
 DEST_DIR="${DEST_DIR%/}"
 DEST="$DEST_DIR/ethertap.vst3"
 
+# ── Stray installs ────────────────────────────────────────────────────────────
+# A DAW scans every VST3 folder on the platform, so a leftover EtherTap bundle
+# — under this build's name, an older casing/naming, or in a folder other than
+# the chosen destination — can get loaded alongside (or instead of) the fresh
+# build. Match by case-insensitive substring, not just the exact bundle name,
+# and search every candidate folder including the destination.
+STRAYS=()
+for CAND in "${CANDIDATES[@]}"; do
+  CAND="${CAND%/}"
+  [ -d "$CAND" ] || continue
+  while IFS= read -r -d '' MATCH; do
+    [ "$MATCH" = "$DEST" ] && continue
+    STRAYS+=("$MATCH")
+  done < <(find "$CAND" -maxdepth 1 -iname '*ethertap*.vst3' -print0 2>/dev/null)
+done
+
+for STRAY in "${STRAYS[@]}"; do
+  step "Found stray install: $STRAY"
+  ACTION=""
+  if $ASSUME_YES; then
+    ACTION="delete"
+  elif [ ! -t 0 ]; then
+    step "Non-interactive — leaving $STRAY untouched"
+    continue
+  elif $HAVE_GUM; then
+    ACTION=$(printf '%s\n' "Rename to .bak" "Delete" "Leave it" |
+      gum choose --header "$STRAY — what should happen to it?")
+  else
+    echo "$STRAY — what should happen to it?"
+    select CHOICE in "Rename to .bak" "Delete" "Leave it"; do
+      [ -n "$CHOICE" ] && { ACTION="$CHOICE"; break; }
+    done
+  fi
+
+  STRAY_PROBE="$(dirname "$STRAY")"
+  while [ ! -d "$STRAY_PROBE" ] && [ "$STRAY_PROBE" != "/" ] && [ -n "$STRAY_PROBE" ]; do
+    STRAY_PROBE="$(dirname "$STRAY_PROBE")"
+  done
+  STRAY_SUDO=()
+  if [ ! -w "$STRAY_PROBE" ] && command -v sudo >/dev/null 2>&1; then
+    STRAY_SUDO=(sudo)
+  fi
+
+  case "$ACTION" in
+    "Rename to .bak")
+      BAK="${STRAY}.bak"
+      [ -e "$BAK" ] && "${STRAY_SUDO[@]}" rm -rf "$BAK"
+      "${STRAY_SUDO[@]}" mv "$STRAY" "$BAK"
+      step "Renamed $STRAY -> $BAK"
+      ;;
+    "Delete"|delete)
+      "${STRAY_SUDO[@]}" rm -rf "$STRAY"
+      step "Deleted $STRAY"
+      ;;
+    *)
+      step "Leaving $STRAY untouched"
+      ;;
+  esac
+done
+
 # ── Privilege ─────────────────────────────────────────────────────────────────
 # Writing into a system-wide plug-in folder needs root; a user folder does not.
 # Decide by testing the deepest existing ancestor rather than the leaf, since

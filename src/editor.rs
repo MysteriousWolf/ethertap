@@ -255,6 +255,16 @@ const SPACING_BTN_BASELINE: f32 = 10.0;
 const SPACING_FX_ROW_GAP: f32 = 12.0;
 const SCAN_MODAL_W: f32 = 290.0;
 const MIDI_MODAL_W: f32 = 240.0;
+/// Max chars (ellipsis included) for a device name in the Targets section —
+/// that row also carries an icon and a fixed-width trailing button cluster
+/// (reorder/disconnect/remove), which is the tighter budget of the modal's
+/// two name-bearing row shapes.
+const TARGET_ROW_NAME_MAX_CHARS: usize = 20;
+/// Max chars (ellipsis included) for a device name in the Recently
+/// Used/New sections — those rows are a plain "+ name" button with no
+/// trailing cluster, so they can afford a longer budget than
+/// `TARGET_ROW_NAME_MAX_CHARS`.
+const AVAILABLE_ROW_NAME_MAX_CHARS: usize = 28;
 /// Vertical gap between titled sections in the main column.
 const SECTION_GAP: f32 = 3.0;
 /// Inner padding of every section frame: [top, right, bottom, left].
@@ -315,6 +325,10 @@ enum TargetRowState {
     /// this checkpoint's judgment-call notes) simply a row this checkpoint
     /// has no live per-target status for yet.
     Absent,
+    /// User clicked "disconnect" on this target this session. Distinct from
+    /// `Absent` so the row can offer a "reconnect" action instead of just
+    /// sitting there looking identical to a genuinely unplugged device.
+    Suppressed,
 }
 
 /// Classifies one Targets-section row from the worker's real per-target
@@ -337,6 +351,7 @@ fn classify_target_row_state(
             crate::midi_clock::TargetLiveState::Connected => TargetRowState::Connected,
             crate::midi_clock::TargetLiveState::Connecting => TargetRowState::Connecting,
             crate::midi_clock::TargetLiveState::Absent => TargetRowState::Absent,
+            crate::midi_clock::TargetLiveState::Suppressed => TargetRowState::Suppressed,
         })
         .unwrap_or(TargetRowState::Absent)
 }
@@ -357,22 +372,44 @@ fn passthrough_primary_name<'a>(
         .map(|t| t.name.as_str())
 }
 
+/// Truncates a device name to `max_chars` (counting the ellipsis itself),
+/// appending `…`. The MIDI targets modal is a fixed-width panel
+/// (`MIDI_MODAL_W`) with a fixed-width trailing button cluster on every row —
+/// without this, a long device name's intrinsic text width blows past the
+/// panel edge and pushes the reorder/disconnect/remove buttons out of the
+/// visible/clickable area entirely (reported: buttons "overlap/underlap" and
+/// disappear off the right edge for long names). iced_widget 0.14's `text`
+/// widget has no CSS-style truncation, so this is done on the string before
+/// it ever reaches the widget tree. `max_chars` must be ≥ 1; a name at or
+/// under the budget passes through unchanged. Operates on `char` count, not
+/// bytes, so it never splits a multi-byte UTF-8 sequence.
+fn truncate_device_name(name: &str, max_chars: usize) -> String {
+    let char_count = name.chars().count();
+    if char_count <= max_chars {
+        return name.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let head: String = name.chars().take(keep).collect();
+    format!("{head}\u{2026}")
+}
+
 /// Splits live-scanned devices not already in the target list into
 /// "recently used" (present in `history`) and "new" (not present in
 /// `history`) — design doc's states (d)/(e). `history` is a slice of
 /// previously-seen device names, sourced from the persisted device-history
 /// field (Checkpoint 8) at this function's call site.
 ///
-/// `new_devices` returns full descriptors (not just names) — Checkpoint 7:
-/// the only bucket with a working add action needs to carry `stable_id`
-/// through into `AddMidiTarget`, not re-wrap a bare name. `recently_used`
-/// stays name-only since it has no working add action yet (follow-up F-3).
+/// Both buckets return full descriptors (not just names) — the add action
+/// needs to carry `stable_id` through into `AddMidiTarget`, not re-wrap a
+/// bare name. Previously `recently_used` was name-only and rendered as inert
+/// text, so a device already in history could never be manually re-added
+/// (follow-up F-3, now closed).
 fn classify_available_devices<'a>(
     live: &'a [crate::midi_watcher::MidiTargetDescriptor],
     targeted: &[String],
     history: &[String],
 ) -> (
-    Vec<&'a str>,
+    Vec<&'a crate::midi_watcher::MidiTargetDescriptor>,
     Vec<&'a crate::midi_watcher::MidiTargetDescriptor>,
 ) {
     let mut recently_used = Vec::new();
@@ -382,7 +419,7 @@ fn classify_available_devices<'a>(
             continue;
         }
         if history.iter().any(|h| h == &d.name) {
-            recently_used.push(d.name.as_str());
+            recently_used.push(d);
         } else {
             new_devices.push(d);
         }
@@ -631,6 +668,33 @@ fn ghost_btn_style(_theme: &Theme, status: button::Status) -> button::Style {
             text_color: PALETTE.text,
             ..base
         },
+        button::Status::Active | button::Status::Disabled => base,
+    }
+}
+
+/// Icon-only action button (reorder / disconnect / reconnect / remove / add,
+/// used throughout the MIDI targets modal). Unlike `ghost_btn_style` (no
+/// background or border at any state — reserved for the header's dismiss ×),
+/// this carries a visible hairline frame at rest and a filled hover/press
+/// state, so a small glyph still reads as a clickable control rather than
+/// static text.
+fn modal_icon_btn_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let base = button::Style {
+        background: Some(Background::Color(PALETTE.surface)),
+        border: Border {
+            color: PALETTE.surface_border,
+            width: 1.0,
+            radius: BORDER_RADIUS_BTN.into(),
+        },
+        text_color: PALETTE.text_dim,
+        ..Default::default()
+    };
+    match status {
+        button::Status::Hovered => button::Style {
+            text_color: PALETTE.text,
+            ..lighten(base, 0.06)
+        },
+        button::Status::Pressed => lighten(base, -0.03),
         button::Status::Active | button::Status::Disabled => base,
     }
 }
@@ -894,6 +958,9 @@ pub struct EditorData {
     /// Session-only manual-disconnect channel (Checkpoint 4b) — see
     /// `EtherTap::disconnect_tx`'s field doc in `src/lib.rs`.
     pub disconnect_tx: crossbeam_channel::Sender<crate::midi_watcher::MidiTargetDescriptor>,
+    /// Session-only manual-reconnect channel — see `EtherTap::reconnect_tx`'s
+    /// field doc in `src/lib.rs`.
+    pub reconnect_tx: crossbeam_channel::Sender<crate::midi_watcher::MidiTargetDescriptor>,
     /// GUI-visible write-through target for the MIDI clock worker's
     /// auto-connect pick (mirrors `connected_device`'s worker→GUI pattern).
     /// Read as an override on top of the persisted `midi_out_targets` field
@@ -1034,6 +1101,7 @@ pub(crate) fn create_editor(plugin: &crate::EtherTap) -> Option<Box<dyn Editor>>
         cmd_tx: plugin.cmd_tx.clone(),
         device_change_tx: plugin.device_change_tx.clone(),
         disconnect_tx: plugin.disconnect_tx.clone(),
+        reconnect_tx: plugin.reconnect_tx.clone(),
         midi_out_device_autopick: plugin.midi_out_device_autopick.clone(),
         midi_bridge_connected: plugin.midi_bridge_connected.clone(),
         midi_bridge_connecting: plugin.midi_bridge_connecting.clone(),
@@ -1110,6 +1178,7 @@ enum Message {
     /// NOT touch the persisted list (design doc: "Manual disconnect vs.
     /// target-list membership").
     DisconnectMidiTarget(usize),
+    ReconnectMidiTarget(usize),
     /// Move the target at this index one position toward index 0
     /// (passthrough-primary).
     MoveMidiTargetUp(usize),
@@ -1276,6 +1345,20 @@ impl EtherTapEditor {
                 {
                     nice_warn!(
                         "[EtherTap] editor: DisconnectMidiTarget dropped (worker channel full)"
+                    );
+                }
+            }
+            Message::ReconnectMidiTarget(index) => {
+                // Counterpart to DisconnectMidiTarget above — un-suppresses
+                // the target in place, no remove+re-add required. Same
+                // session-only channel shape, deliberately not
+                // `device_change_tx` for the same reason disconnect isn't.
+                let targets = current_targets(&data.params.midi_out_targets.lock());
+                if let Some(target) = targets.into_iter().nth(index)
+                    && data.reconnect_tx.try_send(target).is_err()
+                {
+                    nice_warn!(
+                        "[EtherTap] editor: ReconnectMidiTarget dropped (worker channel full)"
                     );
                 }
             }
@@ -1620,51 +1703,80 @@ impl EtherTapEditor {
                     // state via descriptor-match against `midi_target_status`,
                     // not just index 0.
                     let state = classify_target_row_state(target, &target_status);
+                    // Colors carry every signal on this row — no text badges
+                    // (a "BRIDGE"/"DISCONNECTED" label pair used to sit here,
+                    // but on a long device name they ran past the fixed-width
+                    // panel edge and pushed the action buttons off-screen).
+                    // `Suppressed` gets `err` (red), distinct from
+                    // `Connecting`'s `warn` (amber) — before this they shared
+                    // a color and were indistinguishable at a glance.
                     let (icon, icon_color) = match state {
                         TargetRowState::Connected => (icon::LINK, PALETTE.ok),
                         TargetRowState::Connecting => (icon::LINK, PALETTE.warn),
                         TargetRowState::Absent => (icon::LINK_BROKEN, PALETTE.muted),
+                        TargetRowState::Suppressed => (icon::LINK_BROKEN, PALETTE.err),
                     };
                     let is_primary = primary_name == Some(target.name.as_str());
-                    let mut row = Row::new()
+                    // The passthrough-primary ("bridge") role, formerly a
+                    // separate text badge, is now just the name's own color.
+                    let name_color = if is_primary {
+                        PALETTE.accent
+                    } else {
+                        PALETTE.text
+                    };
+                    let row = Row::new()
                         .push(t!(icon).size(10).font(SOLAR_BOLD).color(icon_color))
                         .push(hgap(4.0))
-                        .push(t!(target.name.clone()).size(9).color(PALETTE.text));
-                    if is_primary {
-                        row = row
-                            .push(hgap(6.0))
-                            .push(t!("BRIDGE").size(7).color(PALETTE.accent));
-                    }
-                    row = row.push(Space::new().width(Length::Fill));
+                        .push(
+                            t!(truncate_device_name(
+                                &target.name,
+                                TARGET_ROW_NAME_MAX_CHARS
+                            ))
+                            .size(9)
+                            .color(name_color),
+                        );
+                    let mut row = row.push(Space::new().width(Length::Fill));
                     // Reorder — up/down-arrow buttons (no drag-and-drop primitive
                     // exists in iced_widget 0.14.2 — design doc's resolved v1).
                     let up_btn = Button::new(t!("\u{25b2}").size(8).color(PALETTE.text_dim))
-                        .style(ghost_btn_style)
-                        .padding([0, 3]);
+                        .style(modal_icon_btn_style)
+                        .padding([1, 4]);
                     row = row.push(if i > 0 {
                         up_btn.on_press(Message::MoveMidiTargetUp(i))
                     } else {
                         up_btn
                     });
+                    row = row.push(hgap(3.0));
                     let down_btn = Button::new(t!("\u{25bc}").size(8).color(PALETTE.text_dim))
-                        .style(ghost_btn_style)
-                        .padding([0, 3]);
+                        .style(modal_icon_btn_style)
+                        .padding([1, 4]);
                     row = row.push(if i < last_index {
                         down_btn.on_press(Message::MoveMidiTargetDown(i))
                     } else {
                         down_btn
                     });
-                    row = row.push(hgap(2.0)).push(
+                    row = row.push(hgap(3.0));
+                    // Disconnect (session-only suppress) vs. Reconnect
+                    // (un-suppress) — mutually exclusive actions on the same
+                    // slot, swapped based on live state so there's never a
+                    // dead "disconnect" button sitting on an already-
+                    // disconnected row with nothing useful to do.
+                    row = row.push(if state == TargetRowState::Suppressed {
+                        Button::new(t!("\u{21bb}").size(9).color(PALETTE.ok))
+                            .on_press(Message::ReconnectMidiTarget(i))
+                            .style(modal_icon_btn_style)
+                            .padding([1, 4])
+                    } else {
                         Button::new(t!("\u{23fb}").size(9).color(PALETTE.warn))
                             .on_press(Message::DisconnectMidiTarget(i))
-                            .style(ghost_btn_style)
-                            .padding([0, 3]),
-                    );
-                    row = row.push(
+                            .style(modal_icon_btn_style)
+                            .padding([1, 4])
+                    });
+                    row = row.push(hgap(3.0)).push(
                         Button::new(t!("\u{2715}").size(9).color(PALETTE.err))
                             .on_press(Message::RemoveMidiTarget(i))
-                            .style(ghost_btn_style)
-                            .padding([0, 3]),
+                            .style(modal_icon_btn_style)
+                            .padding([1, 4]),
                     );
                     modal_col = modal_col.push(row.align_y(Alignment::Center));
                 }
@@ -1686,13 +1798,22 @@ impl EtherTapEditor {
             if recently_used.is_empty() {
                 modal_col = modal_col.push(t!("\u{2014}").size(9).color(PALETTE.surface_border));
             } else {
-                for name in &recently_used {
+                for d in &recently_used {
                     modal_col = modal_col.push(
-                        Row::new()
-                            .push(t!("+").size(10).color(PALETTE.text_dim))
-                            .push(hgap(4.0))
-                            .push(t!(name.to_string()).size(9).color(PALETTE.text_dim))
-                            .align_y(Alignment::Center),
+                        Button::new(
+                            Row::new()
+                                .push(t!("+").size(10).color(PALETTE.text_dim))
+                                .push(hgap(4.0))
+                                .push(
+                                    t!(truncate_device_name(&d.name, AVAILABLE_ROW_NAME_MAX_CHARS))
+                                        .size(9)
+                                        .color(PALETTE.text),
+                                )
+                                .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::AddMidiTarget((*d).clone()))
+                        .style(modal_icon_btn_style)
+                        .padding([2, 4]),
                     );
                 }
             }
@@ -1703,24 +1824,24 @@ impl EtherTapEditor {
                 modal_col = modal_col.push(t!("\u{2014}").size(9).color(PALETTE.surface_border));
             } else {
                 for d in &new_devices {
-                    // Only newly-scanned devices (state e) get a working add
-                    // action this checkpoint — "recently used" (state d,
-                    // above) stays non-interactive until a device-history
-                    // data source exists (follow-up F-3). `(*d).clone()`
-                    // carries the live descriptor's `stable_id` straight
-                    // into the target list (Checkpoint 7) instead of
-                    // re-wrapping just the name.
+                    // `(*d).clone()` carries the live descriptor's
+                    // `stable_id` straight into the target list (Checkpoint
+                    // 7) instead of re-wrapping just the name.
                     modal_col = modal_col.push(
                         Button::new(
                             Row::new()
                                 .push(t!("+").size(10).color(PALETTE.text_dim))
                                 .push(hgap(4.0))
-                                .push(t!(d.name.clone()).size(9).color(PALETTE.text))
+                                .push(
+                                    t!(truncate_device_name(&d.name, AVAILABLE_ROW_NAME_MAX_CHARS))
+                                        .size(9)
+                                        .color(PALETTE.text),
+                                )
                                 .align_y(Alignment::Center),
                         )
                         .on_press(Message::AddMidiTarget((*d).clone()))
-                        .style(ghost_btn_style)
-                        .padding([1, 2]),
+                        .style(modal_icon_btn_style)
+                        .padding([2, 4]),
                     );
                 }
             }
@@ -3193,6 +3314,22 @@ mod tests {
         );
     }
 
+    /// Suppressed must classify distinctly from Absent — the row rendering
+    /// depends on this to offer a reconnect action only for a user-initiated
+    /// disconnect, not for a genuinely absent device.
+    #[test]
+    fn classify_target_row_state_suppressed() {
+        let target = desc("Target A");
+        let statuses = vec![status(
+            "Target A",
+            crate::midi_clock::TargetLiveState::Suppressed,
+        )];
+        assert_eq!(
+            classify_target_row_state(&target, &statuses),
+            TargetRowState::Suppressed
+        );
+    }
+
     #[test]
     fn classify_target_row_state_no_match_falls_back_to_absent() {
         // Row not yet reported by the worker (e.g. an add pushed via
@@ -3264,6 +3401,38 @@ mod tests {
         assert_eq!(passthrough_primary_name(&[], &[]), None);
     }
 
+    // ── truncate_device_name ─────────────────────────────────────────────
+
+    #[test]
+    fn truncate_device_name_passes_short_name_through_unchanged() {
+        assert_eq!(truncate_device_name("Short", 20), "Short");
+    }
+
+    #[test]
+    fn truncate_device_name_at_exactly_the_budget_is_unchanged() {
+        let name = "12345678901234567890"; // exactly 20 chars
+        assert_eq!(truncate_device_name(name, 20), name);
+    }
+
+    #[test]
+    fn truncate_device_name_over_budget_gets_ellipsis() {
+        let name = "EtherTap Very Long Hardware Device Name";
+        let truncated = truncate_device_name(name, 20);
+        assert_eq!(truncated.chars().count(), 20);
+        assert!(truncated.ends_with('\u{2026}'));
+        assert!(name.starts_with(truncated.trim_end_matches('\u{2026}')));
+    }
+
+    #[test]
+    fn truncate_device_name_never_splits_a_multibyte_char() {
+        // Each "é" is 2 bytes in UTF-8 — a byte-index truncation would panic
+        // or produce invalid UTF-8 if it landed mid-character.
+        let name = "éééééééééééééééééééééééé";
+        let truncated = truncate_device_name(name, 10);
+        assert_eq!(truncated.chars().count(), 10);
+        assert!(truncated.ends_with('\u{2026}'));
+    }
+
     // ── classify_available_devices (Checkpoint 4a) ─────────────────────────
 
     /// Collects `new_devices`' names for assertion convenience — the return
@@ -3288,7 +3457,7 @@ mod tests {
         let targeted = vec![];
         let history = vec!["B".to_string()];
         let (recently_used, new_devices) = classify_available_devices(&live, &targeted, &history);
-        assert_eq!(recently_used, vec!["B"]);
+        assert_eq!(names_of(&recently_used), vec!["B"]);
         assert_eq!(names_of(&new_devices), vec!["A", "C"]);
     }
 
@@ -3315,6 +3484,25 @@ mod tests {
             new_devices[0].stable_id,
             Some(42),
             "new_devices must carry the live descriptor's stable_id, not just its name"
+        );
+    }
+
+    /// Recently-used devices need a working add action too (the RECENTLY USED
+    /// bucket was previously name-only and rendered as inert text — a device
+    /// already in history could never be manually re-added). The fix carries
+    /// the full descriptor, same as `new_devices`.
+    #[test]
+    fn classify_available_devices_recently_used_bucket_preserves_stable_id() {
+        let live = vec![crate::midi_watcher::MidiTargetDescriptor {
+            name: "Hardware With Id".to_string(),
+            stable_id: Some(7),
+        }];
+        let history = vec!["Hardware With Id".to_string()];
+        let (recently_used, _) = classify_available_devices(&live, &[], &history);
+        assert_eq!(
+            recently_used[0].stable_id,
+            Some(7),
+            "recently_used must carry the live descriptor's stable_id so it can be re-added"
         );
     }
 
